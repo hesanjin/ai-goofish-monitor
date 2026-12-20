@@ -86,13 +86,13 @@ def test_clean_market_items_keeps_negated_defects_and_gift_accessories():
     items = [
         {
             "item_id": "good1",
-            "title": "国行无锁 iPhone SE3 128G 无进水无扩容无拆机 箱说全 送手机壳钢化膜 回收勿扰",
+            "title": "国行无锁 iPhone SE3 128G 无进水无扩容无拆机 无隐藏ID 非卡贴机 完美主义者勿拍 箱说全 送手机壳钢化膜 回收勿扰",
             "price": 1280,
             "seller": "u1",
         },
         {
             "item_id": "good2",
-            "title": "个人自用 iPhone SE3 128G 无漏液无暗病 带原装充电线",
+            "title": "个人自用 iPhone SE3 128G 无任何暗病 没有配置锁 不是卡贴机 带原装充电线",
             "price": 1300,
             "seller": "u2",
         },
@@ -114,6 +114,12 @@ def test_clean_market_items_keeps_negated_defects_and_gift_accessories():
             "price": 1200,
             "seller": "u5",
         },
+        {
+            "item_id": "bad_mdm",
+            "title": "iPhone SE3 标价64g配置锁原机",
+            "price": 660,
+            "seller": "u6",
+        },
     ]
     valid, rejected = clean_market_items(
         items,
@@ -121,7 +127,7 @@ def test_clean_market_items_keeps_negated_defects_and_gift_accessories():
         config=ArbitrageConfig(),
     )
     assert {i["item_id"] for i in valid} == {"good1", "good2"}
-    assert {r.item_id for r in rejected} == {"bad_defect", "bad_acc", "bad_recycle"}
+    assert {r.item_id for r in rejected} == {"bad_defect", "bad_acc", "bad_recycle", "bad_mdm"}
 
 
 def test_analyze_keyword_isolates_sampling_snapshots_and_detects_go_and_drops(tmp_path: Path):
