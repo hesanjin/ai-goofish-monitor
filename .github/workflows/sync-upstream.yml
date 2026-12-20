@@ -1,0 +1,88 @@
+# 自动同步上游仓库 (Usagi-org/ai-goofish-monitor)
+#
+# 安全设计（防止上游仓库被删除/清空/重写历史导致 fork 被污染）：
+#   1. 上游不可达（已删除/改名/私有化）→ 安全跳过，不做任何改动
+#   2. 上游历史与本仓库分叉（被重置/强制推送重写）→ 跳过，等待人工检查
+#   3. 上游代码完整性守卫：核心代码文件消失（被清空成公告仓库）→ 跳过
+#   4. 只做 fast-forward 合并（--ff-only），绝不强制推送，永远不会覆盖已有内容
+#   5. 所有检查失败均为优雅退出（exit 0），不会反复发送失败告警邮件
+
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '0 21 * * *'   # 每天 UTC 21:00（东京时间 06:00 / 北京时间 05:00）
+  workflow_dispatch: {}     # 支持在 Actions 页面手动触发
+
+permissions:
+  contents: write           # 允许 workflow token 推送到本 fork
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        id: fetch
+        continue-on-error: true   # 上游被删时不中断后续守卫步骤
+        run: |
+          git remote add upstream https://github.com/Usagi-org/ai-goofish-monitor.git
+          git fetch upstream master
+          echo "upstream_head=$(git rev-parse upstream/master)" >> "$GITHUB_OUTPUT"
+
+      - name: Safety guards
+        id: guard
+        run: |
+          # 守卫 1：上游不可达（被删除/改名/私有化）→ 跳过
+          if [ -z "${{ steps.fetch.outputs.upstream_head }}" ]; then
+            echo "::notice::上游仓库不可达（可能已删除或迁移），本次跳过同步，fork 保持不变。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 守卫 2：上游历史必须仍是本仓库历史的延续（防重置/重写历史）
+          if ! git merge-base --is-ancestor HEAD upstream/master; then
+            echo "::warning::上游 master 历史与本仓库分叉（可能被重置或重写），本次跳过同步，请人工检查。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 守卫 3：上游代码完整性（防"清空成公告仓库"），src/ 与 spider_v2.py 至少一个存在
+          has_code=false
+          if git cat-file -e upstream/master:spider_v2.py 2>/dev/null; then has_code=true; fi
+          if [ "$(git ls-tree --name-only upstream/master src/ 2>/dev/null | wc -l)" -gt 0 ]; then has_code=true; fi
+          if [ "$has_code" = false ]; then
+            echo "::warning::上游 master 缺少核心代码文件（可能被清空），本次跳过同步，请人工检查。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 无新提交 → 无需同步
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse upstream/master)" ]; then
+            echo "上游无新提交。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Fast-forward and push
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          git merge --ff-only upstream/master
+          git push origin master
+          echo "✅ 已同步到上游最新提交: $(git rev-parse HEAD)"
