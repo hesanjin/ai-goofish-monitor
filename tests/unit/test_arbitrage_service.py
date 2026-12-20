@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pytest
 
+from src.core.cron_utils import validate_cron_expression
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
 from src.infrastructure.persistence.sqlite_connection import sqlite_connection
 from src.infrastructure.persistence.storage_names import (
@@ -14,10 +16,16 @@ from src.infrastructure.persistence.storage_names import (
 )
 from src.services.arbitrage_service import (
     ArbitrageConfig,
+    SAMPLING_SILENT_RULE,
     analyze_keyword_arbitrage,
     build_arbitrage_leaderboard,
+    build_sampling_task_create,
+    build_snipe_task_create,
+    build_staggered_sampling_cron,
+    build_staggered_snipe_cron,
     clean_market_items,
     get_latest_sampling_time,
+    write_snipe_criteria_file,
 )
 
 
@@ -368,3 +376,100 @@ def test_empty_and_equal_price_edge_cases(tmp_path: Path):
     assert eq_report.verdict == "GO"
     assert eq_report.dispersion_ratio == 0.0
     assert eq_report.fresh_24h_ratio is None
+
+
+def test_staggered_crons_never_collide_and_enforce_anti_ban_bounds():
+    # 采样任务批量错峰（6个词都不撞同一分钟，含跨小时顺延）
+    sampling_crons = [build_staggered_sampling_cron(i) for i in range(6)]
+    assert len(set(sampling_crons)) == 6
+    for expr in sampling_crons:
+        assert validate_cron_expression(expr) == expr
+    assert sampling_crons[0] == "5 9,21 * * *"
+    assert sampling_crons[5] == "5 10,22 * * *"
+
+    # 蹲货任务低差异错峰（前 4 个任务彼此至少间隔 5 分钟，仅在 8-23 点运行）
+    snipe_crons = [build_staggered_snipe_cron(i, interval_minutes=20) for i in range(4)]
+    assert snipe_crons == [
+        "0,20,40 8-23 * * *",
+        "10,30,50 8-23 * * *",
+        "5,25,45 8-23 * * *",
+        "15,35,55 8-23 * * *",
+    ]
+    for expr in snipe_crons:
+        assert validate_cron_expression(expr) == expr
+
+    # 高频危险参数（<15分钟）必须拒绝
+    with pytest.raises(ValueError, match="防风控"):
+        build_staggered_snipe_cron(0, interval_minutes=5)
+
+
+def test_sampling_and_snipe_task_builders_and_prompt_generation(tmp_path: Path):
+    # 1) 构造采样任务（固定账号 vs 自动策略）
+    sample_fixed = build_sampling_task_create(
+        "iphone se3 128g",
+        slot_index=1,
+        account_state_file="state/account_1.json",
+    )
+    assert sample_fixed.task_name == "[行情采样] iphone se3 128g"
+    assert sample_fixed.decision_mode == "keyword"
+    assert sample_fixed.keyword_rules == [SAMPLING_SILENT_RULE]
+    assert sample_fixed.free_shipping is False
+    assert sample_fixed.personal_only is False
+    assert sample_fixed.max_pages == 2
+    assert sample_fixed.account_strategy == "fixed"
+    assert sample_fixed.min_price is None and sample_fixed.max_price is None
+
+    sample_auto = build_sampling_task_create("iphone se3 128g", slot_index=0)
+    assert sample_auto.account_strategy == "auto"
+
+    # 2) 构造真实 GO 报告并生成确定性 criteria + 蹲货任务
+    db_path = str(tmp_path / "promote.sqlite3")
+    rows = [
+        {
+            "keyword": "iphone se3 128g",
+            "task_name": "[行情采样] iphone se3 128g",
+            "snapshot_time": "2026-12-20T09:00:00",
+            "run_id": "r1",
+            "item_id": f"p_{i}",
+            "title": f"国行 iPhone SE3 128G 个人自用 #{i}",
+            "price": 1200 + i * 15,
+            "seller": f"user_{i}",
+        }
+        for i in range(16)
+    ]
+    _insert_snapshots(db_path, rows)
+    report = analyze_keyword_arbitrage("iphone se3 128g", db_path=db_path)
+    assert report.verdict == "GO"
+
+    prompts_dir = tmp_path / "prompts"
+    criteria_path = write_snipe_criteria_file(report, prompts_dir=str(prompts_dir))
+    criteria_text = Path(criteria_path).read_text(encoding="utf-8")
+
+    # 校验与 base_prompt.txt 拼接后满足 spider_v2.py 规则（无残留占位符、长度合规）
+    base_prompt = Path("prompts/base_prompt.txt").read_text(encoding="utf-8")
+    merged = base_prompt.replace("{{CRITERIA_SECTION}}", criteria_text)
+    assert "{{CRITERIA_SECTION}}" not in merged
+    assert len(merged) > 500
+    assert "防止截断误判原则" in criteria_text
+    assert f"¥{report.p40:.0f}" in criteria_text
+
+    snipe_task = build_snipe_task_create(
+        report,
+        criteria_file=criteria_path,
+        slot_index=2,
+        account_state_file="state/account_1.json",
+    )
+    assert snipe_task.task_name == "[蹲货狙击] iphone se3 128g"
+    assert snipe_task.decision_mode == "ai"
+    assert snipe_task.analyze_images is False
+    assert snipe_task.free_shipping is False
+    assert snipe_task.personal_only is True
+    assert snipe_task.new_publish_option == "最新"
+    assert snipe_task.max_pages == 1
+    assert snipe_task.account_strategy == "fixed"
+    assert snipe_task.max_price == str(report.recommended_max_price)
+
+    # 3) 非 GO 词默认拒绝晋升
+    empty_report = analyze_keyword_arbitrage("missing_kw", db_path=db_path)
+    with pytest.raises(ValueError, match="不满足直接转蹲货门槛"):
+        build_snipe_task_create(empty_report, criteria_file=criteria_path)

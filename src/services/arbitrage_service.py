@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Optional
 
+from src.core.cron_utils import validate_cron_expression
+from src.domain.models.task import TaskCreate
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
 from src.infrastructure.persistence.sqlite_connection import sqlite_connection
 from src.infrastructure.persistence.storage_names import (
@@ -29,6 +32,16 @@ from src.services.result_blacklist_service import (
 
 MARKET_SAMPLING_PREFIX = "[行情采样]"
 SNIPE_TASK_PREFIX = "[蹲货狙击]"
+SAMPLING_SILENT_RULE = "__ARBITRAGE_SAMPLE_SILENT__"
+
+DEFAULT_SAMPLING_MAX_PAGES = 2
+DEFAULT_SNIPE_MAX_PAGES = 1
+DEFAULT_SAMPLING_STAGGER_MINUTES = 12
+DEFAULT_SNIPE_STAGGER_MINUTES = 7
+DEFAULT_SNIPE_INTERVAL_MINUTES = 20
+MIN_SAFE_SNIPE_INTERVAL_MINUTES = 15
+MAX_SAFE_SNIPE_INTERVAL_MINUTES = 60
+DEFAULT_SNIPE_ACTIVE_HOURS = "8-23"
 
 DEFAULT_HARD_ACCESSORY_TERMS: tuple[str, ...] = (
     "空盒",
@@ -843,3 +856,230 @@ def build_arbitrage_leaderboard(
         )
     )
     return reports
+
+
+def build_sampling_task_name(keyword: str) -> str:
+    return f"{MARKET_SAMPLING_PREFIX} {keyword.strip()}"
+
+
+def build_snipe_task_name(keyword: str) -> str:
+    return f"{SNIPE_TASK_PREFIX} {keyword.strip()}"
+
+
+def build_staggered_sampling_cron(
+    slot_index: int = 0,
+    *,
+    base_hours: tuple[int, ...] = (9, 21),
+    start_minute: int = 5,
+    step_minutes: int = DEFAULT_SAMPLING_STAGGER_MINUTES,
+) -> str:
+    """生成错峰行情采样 Cron（默认早晚各 1 次，词间错开 ≥12 分钟，杜绝并发启动）。"""
+    if slot_index < 0:
+        raise ValueError("slot_index 不能为负数")
+    if step_minutes < 5:
+        raise ValueError("出于防风控考虑，采样任务错峰步长不得小于 5 分钟")
+
+    total_minutes = start_minute + slot_index * step_minutes
+    hour_shift, minute = divmod(total_minutes, 60)
+    hours = sorted({(h + hour_shift) % 24 for h in base_hours})
+    hours_expr = ",".join(str(h) for h in hours)
+    expr = f"{minute} {hours_expr} * * *"
+    return validate_cron_expression(expr) or expr
+
+
+def _low_discrepancy_offset(slot_index: int, modulus: int) -> int:
+    """用二进制位反转低差异序列在 [0, modulus) 内最大化相邻任务间隔。"""
+    if slot_index <= 0 or modulus <= 1:
+        return 0
+    # Van der Corput base-2 sequence: 1->1/2, 2->1/4, 3->3/4, 4->1/8 ...
+    n = slot_index
+    denom = 1.0
+    frac = 0.0
+    while n > 0:
+        denom *= 2.0
+        frac += (n & 1) / denom
+        n >>= 1
+    return int(round(frac * modulus)) % modulus
+
+
+def build_staggered_snipe_cron(
+    slot_index: int = 0,
+    *,
+    interval_minutes: int = DEFAULT_SNIPE_INTERVAL_MINUTES,
+    active_hours: str = DEFAULT_SNIPE_ACTIVE_HOURS,
+) -> str:
+    """生成防风控错峰蹲货 Cron（强制 15~60 分钟间隔、仅白天/晚间活跃时段、低差异最大间隔错峰）。"""
+    if slot_index < 0:
+        raise ValueError("slot_index 不能为负数")
+    if not (MIN_SAFE_SNIPE_INTERVAL_MINUTES <= interval_minutes <= MAX_SAFE_SNIPE_INTERVAL_MINUTES):
+        raise ValueError(
+            f"出于闲鱼账号防风控保护，蹲货轮询间隔必须在 "
+            f"{MIN_SAFE_SNIPE_INTERVAL_MINUTES}~{MAX_SAFE_SNIPE_INTERVAL_MINUTES} 分钟之间。"
+        )
+
+    offset = _low_discrepancy_offset(slot_index, interval_minutes)
+    minutes = list(range(offset, 60, interval_minutes))
+    minute_expr = ",".join(str(m) for m in minutes)
+    expr = f"{minute_expr} {active_hours} * * *"
+    return validate_cron_expression(expr) or expr
+
+
+def build_snipe_criteria_path(keyword: str, *, prompts_dir: str = "prompts") -> str:
+    slug = normalize_keyword_slug(keyword)
+    return os.path.join(prompts_dir, f"{slug}_snipe_criteria.txt")
+
+
+def render_snipe_criteria_text(report: KeywordArbitrageReport) -> str:
+    """生成专用于实物标准品纯文本捡漏的确定性 AI 评估标准（兼容 base_prompt.txt）。"""
+    p25_text = f"¥{report.p25:.0f}" if report.p25 is not None else "未知"
+    p40_text = f"¥{report.p40:.0f}" if report.p40 is not None else "未知"
+    p50_text = f"¥{report.p50:.0f}" if report.p50 is not None else "未知"
+    max_buy_text = (
+        f"¥{report.recommended_max_price}" if report.recommended_max_price is not None else "未知"
+    )
+    est_profit_text = (
+        f"约 ¥{report.estimated_net_profit}" if report.estimated_net_profit is not None else "待核算"
+    )
+
+    return f"""### **第一部分：核心定位与全市场实测行情基线**
+
+1. **目标商品**：**{report.keyword}**（实物二手标准品个人捡漏，用于低买高卖）。
+2. **全市场实测行情基线**（来自不限价全市场采样清洗结果）：
+   - 有效在售 P25：{p25_text}
+   - **真实快出成交锚点 P40：{p40_text}**
+   - 有效在售中位 P50：{p50_text}
+   - **本任务安全收货上限价：{max_buy_text}**（预估扣邮费与服务费后净利 {est_profit_text}）
+3. **【防止截断误判原则】**：本任务已配置最高价上限过滤，输入 JSON 中的 `价格参考.当前搜索样本` 仅为低价区截断样本。请务必以上述**全市场实测锚点 P40（{p40_text}）**作为市场公允行情基准，**严禁**因低价区均价偏低而把真正低于全市场 P40 的好货误判为“价格偏高”。
+4. **【纯文本判断原则】**：本任务为提速已关闭图片下载，请全面结合 `商品标题`、`商品描述`（完整正文）与 `卖家信息` 综合裁决。
+
+---
+
+### **第二部分：一票否决硬性规则（命中任意一条必须判 `is_recommended: false`）**
+
+1. **非目标整机**：仅售包装盒/空盒/手机壳/贴膜/充电线/单机缺核心配件，或出租、定金、补差价、求购、回收贴。
+2. **硬伤与暗病**：`商品标题` 或 `商品描述` 明确提到拆修、换屏、进水、漏液、花屏、烧屏、暗病、有锁/卡贴、扩容、监管机、隐藏ID、无面容/无指纹、不开机或功能异常（注意区分“无拆修/无进水/无锁”等否定正向描述，切勿误杀）。
+3. **拒绝邮寄**：明确声明“仅同城自提/仅面交不邮寄”。
+4. **职业贩子/批量商家**：卖家主页在售大量同型号/同品类商品，或买卖记录频繁出现维修配件、坏机、批量拿货等商业痕迹，直接判定为商家并否决。
+
+---
+
+### **第三部分：个人卖家识别与信息缺失处理**
+
+1. **个人低频卖家豁免（放宽信用门槛）**：真实个人偶尔出闲置的账号常见「卖家信用优秀/良好」或仅有「买家信用极好」，**不要求强卡“卖家信用极好”**；只要无明显差评且交易记录符合个人日常消费特征即可视为优质个人卖家。
+2. **缺失信息处理**：若正文未提及电池健康度、购买渠道或维修史，请标注为 `NEEDS_MANUAL_CHECK`（不要仅因信息未写全而直接否决）。若价格落在安全收货上限 {max_buy_text} 以内且卖家画像像真实个人，应给出 `is_recommended: true` 并在 `reason` 中点明**报价相对全市场 P40（{p40_text}）的价差空间**及拍前需向卖家确认的 1~2 个关键问题。
+"""
+
+
+def write_snipe_criteria_file(
+    report: KeywordArbitrageReport,
+    *,
+    prompts_dir: str = "prompts",
+) -> str:
+    os.makedirs(prompts_dir, exist_ok=True)
+    path = build_snipe_criteria_path(report.keyword, prompts_dir=prompts_dir)
+    content = render_snipe_criteria_text(report)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return path
+
+
+def build_sampling_task_create(
+    keyword: str,
+    *,
+    slot_index: int = 0,
+    max_pages: int = DEFAULT_SAMPLING_MAX_PAGES,
+    account_state_file: Optional[str] = None,
+    cron: Optional[str] = None,
+) -> TaskCreate:
+    """构造低耗拟人 [行情采样] 任务（无价格截断、零详情页、零AI、零推送、错峰Cron）。"""
+    clean_keyword = str(keyword or "").strip()
+    if not clean_keyword:
+        raise ValueError("关键词不能为空")
+    if max_pages < 1 or max_pages > 5:
+        raise ValueError("出于防风控保护，采样页数建议控制在 1~5 页之间")
+
+    final_cron = cron or build_staggered_sampling_cron(slot_index)
+    account_file = (account_state_file or "").strip() or None
+    return TaskCreate(
+        task_name=build_sampling_task_name(clean_keyword),
+        enabled=True,
+        keyword=clean_keyword,
+        description=(
+            f"{MARKET_SAMPLING_PREFIX} 全市场行情快照采样（不限价、跳过详情与卖家页、静默不通知）"
+        ),
+        analyze_images=False,
+        max_pages=max_pages,
+        personal_only=False,
+        min_price=None,
+        max_price=None,
+        cron=final_cron,
+        ai_prompt_base_file="prompts/base_prompt.txt",
+        ai_prompt_criteria_file="",
+        account_state_file=account_file,
+        account_strategy="fixed" if account_file else "auto",
+        free_shipping=False,
+        new_publish_option=None,
+        region=None,
+        decision_mode="keyword",
+        keyword_rules=[SAMPLING_SILENT_RULE],
+    )
+
+
+def build_snipe_task_create(
+    report: KeywordArbitrageReport,
+    *,
+    criteria_file: str,
+    slot_index: int = 0,
+    interval_minutes: int = DEFAULT_SNIPE_INTERVAL_MINUTES,
+    account_state_file: Optional[str] = None,
+    cron: Optional[str] = None,
+    force: bool = False,
+) -> TaskCreate:
+    """根据套利分析结果构造 [蹲货狙击] 任务（单页最新、个人闲置、不限包邮、纯文本极速AI）。"""
+    if not force and report.verdict != "GO":
+        raise ValueError(
+            f"关键词 '{report.keyword}' 当前评级为 {report.verdict}（{report.verdict_reason}），"
+            "不满足直接转蹲货门槛；若确需强制晋升请显式传入 force=True。"
+        )
+    if report.recommended_max_price is None or report.recommended_min_price is None:
+        raise ValueError(
+            f"关键词 '{report.keyword}' 缺少有效价格分位（valid={report.valid_item_count}），无法生成收货价格线。"
+        )
+    if not str(criteria_file or "").strip():
+        raise ValueError("蹲货任务必须提供已落盘的 ai_prompt_criteria_file 路径")
+
+    final_cron = cron or build_staggered_snipe_cron(
+        slot_index,
+        interval_minutes=interval_minutes,
+    )
+    account_file = (account_state_file or "").strip() or None
+    p40_label = f"¥{report.p40:.0f}" if report.p40 is not None else "未知"
+    profit_label = (
+        f"¥{report.estimated_net_profit}" if report.estimated_net_profit is not None else "待核算"
+    )
+    return TaskCreate(
+        task_name=build_snipe_task_name(report.keyword),
+        enabled=True,
+        keyword=report.keyword,
+        description=(
+            f"实物标准品个人捡漏：{report.keyword} | "
+            f"全市场快出锚点 P40 {p40_label} | "
+            f"收货区间 ¥{report.recommended_min_price}~¥{report.recommended_max_price} | "
+            f"预估净利约 {profit_label}"
+        ),
+        analyze_images=False,
+        max_pages=DEFAULT_SNIPE_MAX_PAGES,
+        personal_only=True,
+        min_price=str(report.recommended_min_price),
+        max_price=str(report.recommended_max_price),
+        cron=final_cron,
+        ai_prompt_base_file="prompts/base_prompt.txt",
+        ai_prompt_criteria_file=criteria_file,
+        account_state_file=account_file,
+        account_strategy="fixed" if account_file else "auto",
+        free_shipping=False,
+        new_publish_option="最新",
+        region=None,
+        decision_mode="ai",
+        keyword_rules=[],
+    )
