@@ -110,6 +110,40 @@ def _should_analyze_images(task_config: dict) -> bool:
     return str(raw_value).strip().lower() not in {"false", "0", "no", "off"}
 
 
+MARKET_SAMPLING_TAG = "[行情采样]"
+
+
+def _is_market_sampling_task(task_config: dict) -> bool:
+    if not isinstance(task_config, dict):
+        return False
+    task_name = str(task_config.get("task_name") or "").strip()
+    description = str(task_config.get("description") or "")
+    return task_name.startswith(MARKET_SAMPLING_TAG) or MARKET_SAMPLING_TAG in description
+
+
+async def _simulate_human_page_reading(
+    page,
+    *,
+    has_next_page: bool,
+    sleep_fn=random_sleep,
+    randint_fn=random.randint,
+) -> None:
+    """模拟真人在搜索列表页分段滚动浏览并自然停顿，避免机械瞬时翻页。"""
+    scroll_steps = randint_fn(2, 3)
+    for _ in range(scroll_steps):
+        distance = randint_fn(350, 750)
+        try:
+            await page.evaluate(
+                "delta => window.scrollBy({top: delta, behavior: 'smooth'})",
+                distance,
+            )
+        except Exception:
+            pass
+        await sleep_fn(1.8, 3.5)
+    if has_next_page:
+        await sleep_fn(5.0, 9.0)
+
+
 # 搜索页区域弹窗的 class 带 CSS Module hash，线上同时存在多套 hash。
 # 只匹配前缀，避免写死 provItem--QAdOx8nD / searchBtn--Ic6RKcAb 后失效。
 REGION_AREA_WRAP_SELECTOR = "[class*='areaWrap']:visible"
@@ -1012,6 +1046,16 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         )
                     )
 
+                    if _is_market_sampling_task(task_config):
+                        log_time(
+                            f"[行情采样] 第 {page_num}/{max_pages} 页已记录 {len(basic_items)} 条快照，"
+                            "模拟人工浏览后跳过详情与卖家采集。"
+                        )
+                        await _simulate_human_page_reading(
+                            page, has_next_page=page_num < max_pages
+                        )
+                        continue
+
                     total_items_on_page = len(basic_items)
                     for i, item_data in enumerate(basic_items, 1):
                         if debug_limit > 0 and processed_item_count >= debug_limit:
@@ -1118,6 +1162,11 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                 item_data["浏览量"] = await safe_get(
                                     item_do, "browseCnt", default="-"
                                 )
+                                item_desc = str(
+                                    await safe_get(item_do, "desc", default="") or ""
+                                ).strip()
+                                if item_desc:
+                                    item_data["商品描述"] = item_desc
                                 # ...[此处可添加更多从详情页解析出的商品信息]...
 
                                 user_id = await safe_get(seller_do, "sellerId")
