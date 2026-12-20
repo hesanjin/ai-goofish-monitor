@@ -1,11 +1,11 @@
 # 自动同步上游仓库 (Usagi-org/ai-goofish-monitor)
 #
 # 安全设计（防止上游仓库被删除/清空/重写历史导致 fork 被污染）：
-#   1. 上游不可达（已删除/改名/私有化）→ 安全跳过，不做任何改动
-#   2. 上游历史与本仓库分叉（被重置/强制推送重写）→ 跳过，等待人工检查
-#   3. 上游代码完整性守卫：核心代码文件消失（被清空成公告仓库）→ 跳过
-#   4. 只做 fast-forward 合并（--ff-only），绝不强制推送，永远不会覆盖已有内容
-#   5. 所有检查失败均为优雅退出（exit 0），不会反复发送失败告警邮件
+#   1. 上游不可达（已删除/改名/私有化/master 分支没了）→ 安全跳过，不做任何改动
+#   2. 上游历史与本仓库无共同祖先（被重置/清空重建，如"只剩公告 README"那种）→ 跳过
+#   3. 上游代码完整性守卫：核心代码文件消失（被清空）→ 跳过，等待人工检查
+#   4. 合并冲突时自动 abort，绝不强制推送，永远不会覆盖你的内容
+#   5. 所有异常均为优雅退出（不留死循环报错），fork 与本地克隆互为备份
 
 name: Sync upstream
 
@@ -47,21 +47,21 @@ jobs:
       - name: Safety guards
         id: guard
         run: |
-          # 守卫 1：上游不可达（被删除/改名/私有化）→ 跳过
+          # 守卫 1：上游不可达（被删除/改名/私有化/分支没了）→ 跳过
           if [ -z "${{ steps.fetch.outputs.upstream_head }}" ]; then
             echo "::notice::上游仓库不可达（可能已删除或迁移），本次跳过同步，fork 保持不变。"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 守卫 2：上游历史必须仍是本仓库历史的延续（防重置/重写历史）
-          if ! git merge-base --is-ancestor HEAD upstream/master; then
-            echo "::warning::上游 master 历史与本仓库分叉（可能被重置或重写），本次跳过同步，请人工检查。"
+          # 守卫 2：必须存在共同祖先（防"清空重建/重置历史"，如只剩公告 README 的仓库）
+          if ! git merge-base HEAD upstream/master >/dev/null 2>&1; then
+            echo "::warning::上游 master 与本仓库历史无共同祖先（可能被重置或重建），本次跳过同步，请人工检查。"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 守卫 3：上游代码完整性（防"清空成公告仓库"），src/ 与 spider_v2.py 至少一个存在
+          # 守卫 3：上游代码完整性（防"被清空"），src/ 目录与 spider_v2.py 至少一个存在
           has_code=false
           if git cat-file -e upstream/master:spider_v2.py 2>/dev/null; then has_code=true; fi
           if [ "$(git ls-tree --name-only upstream/master src/ 2>/dev/null | wc -l)" -gt 0 ]; then has_code=true; fi
@@ -71,18 +71,22 @@ jobs:
             exit 0
           fi
 
-          # 无新提交 → 无需同步
-          if [ "$(git rev-parse HEAD)" = "$(git rev-parse upstream/master)" ]; then
-            echo "上游无新提交。"
+          # 上游没有新提交 → 无需同步
+          if [ "$(git rev-list --count HEAD..upstream/master)" -eq 0 ]; then
+            echo "上游无新提交，已是最新。"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: Fast-forward and push
+      - name: Merge and push
         if: steps.guard.outputs.skip == 'false'
         run: |
-          git merge --ff-only upstream/master
-          git push origin master
-          echo "✅ 已同步到上游最新提交: $(git rev-parse HEAD)"
+          if git merge upstream/master --no-edit; then
+            git push origin master
+            echo "✅ 已同步上游新提交，当前 HEAD: $(git rev-parse HEAD)"
+          else
+            git merge --abort
+            echo "::warning::自动合并产生冲突（上游改动了你定制过的文件），已放弃本次同步，fork 保持不变，请人工处理。"
+          fi
