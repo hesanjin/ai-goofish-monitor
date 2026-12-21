@@ -479,3 +479,69 @@ def test_sampling_and_snipe_task_builders_and_prompt_generation(tmp_path: Path):
     empty_report = analyze_keyword_arbitrage("missing_kw", db_path=db_path)
     with pytest.raises(ValueError, match="不满足直接转蹲货门槛"):
         build_snipe_task_create(empty_report, criteria_file=criteria_path)
+
+
+def test_valid_items_top20_cooldown_and_keyword_merge(tmp_path):
+    from datetime import datetime, timedelta
+
+    from src.services.arbitrage_service import (
+        get_sampling_cooldown_remaining_minutes,
+        list_arbitrage_keywords,
+    )
+
+    db_path = str(tmp_path / "web_helpers.sqlite3")
+    base_time = datetime(2026, 12, 20, 10, 0, 0)
+    rows = [
+        {
+            "keyword": "iphone se3 128g",
+            "task_name": "[行情采样] iphone se3 128g",
+            "snapshot_time": base_time.isoformat(),
+            "run_id": "r1",
+            "item_id": f"v_{i}",
+            "title": f"国行 iPhone SE3 128G 个人自用 #{i}",
+            "price": 1500 - i * 10,
+            "seller": f"user_{i}",
+        }
+        for i in range(25)
+    ]
+    _insert_snapshots(db_path, rows)
+
+    report = analyze_keyword_arbitrage("iphone se3 128g", db_path=db_path)
+    assert report.valid_item_count == 25
+    assert len(report.valid_items) == 20
+    assert [item.price for item in report.valid_items] == sorted(
+        item.price for item in report.valid_items
+    )
+    assert report.valid_items[0].price == 1260.0
+
+    # 10 分钟后剩余 20 分钟；35 分钟后冷却结束返回 0
+    assert (
+        get_sampling_cooldown_remaining_minutes(
+            "iphone se3 128g",
+            cooldown_minutes=30,
+            db_path=db_path,
+            now=base_time + timedelta(minutes=10),
+        )
+        == 20
+    )
+    assert (
+        get_sampling_cooldown_remaining_minutes(
+            "iphone se3 128g",
+            cooldown_minutes=30,
+            db_path=db_path,
+            now=base_time + timedelta(minutes=35),
+        )
+        == 0
+    )
+
+    # 合并刚 seed 的采样任务词与已有快照词，并按 slug 去重
+    merged = list_arbitrage_keywords(
+        tasks=[
+            {"task_name": "[行情采样] switch oled", "keyword": "switch oled"},
+            {"task_name": "[行情采样] iPhone SE3 128G", "keyword": "iPhone SE3 128G"},
+            {"task_name": "[蹲货狙击] macbook m1", "keyword": "macbook m1"},
+        ],
+        db_path=db_path,
+    )
+    assert merged == ["switch oled", "iPhone SE3 128G"]
+

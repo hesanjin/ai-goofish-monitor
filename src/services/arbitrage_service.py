@@ -42,6 +42,8 @@ DEFAULT_SNIPE_INTERVAL_MINUTES = 20
 MIN_SAFE_SNIPE_INTERVAL_MINUTES = 15
 MAX_SAFE_SNIPE_INTERVAL_MINUTES = 60
 DEFAULT_SNIPE_ACTIVE_HOURS = "8-23"
+DEFAULT_SAMPLING_COOLDOWN_MINUTES = 30
+DEFAULT_VALID_ITEMS_LIMIT = 20
 
 DEFAULT_HARD_ACCESSORY_TERMS: tuple[str, ...] = (
     "空盒",
@@ -154,6 +156,17 @@ class ArbitrageConfig:
 
 
 @dataclass(frozen=True)
+class ValidMarketItem:
+    item_id: str
+    title: str
+    price: float
+    seller: str
+    publish_time: str = ""
+    region: str = ""
+    link: str = ""
+
+
+@dataclass(frozen=True)
 class RejectedItem:
     item_id: str
     title: str
@@ -205,6 +218,7 @@ class KeywordArbitrageReport:
     estimated_net_profit: Optional[int]
     verdict: str
     verdict_reason: str
+    valid_items: list[ValidMarketItem] = field(default_factory=list)
     rejected_items: list[RejectedItem] = field(default_factory=list)
     urgent_drops: list[UrgentPriceDrop] = field(default_factory=list)
 
@@ -375,6 +389,76 @@ def get_latest_sampling_time(
         return None
     latest_text = max(str(s.get("snapshot_time") or "") for s in snapshots)
     return _parse_datetime_safe(latest_text)
+
+
+def get_sampling_cooldown_remaining_minutes(
+    keyword: str,
+    *,
+    cooldown_minutes: int = DEFAULT_SAMPLING_COOLDOWN_MINUTES,
+    db_path: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """计算同词采样冷却剩余分钟数（0 表示当前可立即采样）。"""
+    if cooldown_minutes <= 0:
+        return 0
+    last_time = get_latest_sampling_time(keyword, db_path=db_path)
+    if last_time is None:
+        return 0
+    current = now or datetime.now()
+    elapsed = current - last_time
+    cooldown_delta = timedelta(minutes=cooldown_minutes)
+    if elapsed >= cooldown_delta:
+        return 0
+    remaining_seconds = (cooldown_delta - elapsed).total_seconds()
+    return max(1, int(math.ceil(remaining_seconds / 60.0)))
+
+
+def list_arbitrage_keywords(
+    *,
+    tasks: Optional[Iterable[Any]] = None,
+    db_path: Optional[str] = None,
+) -> list[str]:
+    """合并 tasks 表中的 [行情采样] 词与 price_snapshots 中的已采样词（按 slug 去重）。"""
+    merged: list[str] = []
+    seen_slugs: set[str] = set()
+
+    def _add(raw_keyword: Any) -> None:
+        kw = str(raw_keyword or "").strip()
+        if not kw:
+            return
+        slug = normalize_keyword_slug(kw)
+        if slug in seen_slugs:
+            return
+        seen_slugs.add(slug)
+        merged.append(kw)
+
+    if tasks is not None:
+        for task in tasks:
+            task_name = getattr(task, "task_name", None)
+            keyword = getattr(task, "keyword", None)
+            if isinstance(task, dict):
+                task_name = task.get("task_name")
+                keyword = task.get("keyword")
+            if _is_sampling_task_name(task_name):
+                _add(keyword)
+    else:
+        bootstrap_sqlite_storage(db_path)
+        with sqlite_connection(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT task_name, keyword
+                FROM tasks
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        for row in rows:
+            if _is_sampling_task_name(row["task_name"]):
+                _add(row["keyword"])
+
+    for kw in list_sampled_keywords(db_path=db_path):
+        _add(kw)
+
+    return merged
 
 
 def _match_text_exclusion(
@@ -805,6 +889,23 @@ def analyze_keyword_arbitrage(
         active_item_ids={str(i.get("item_id") or "") for i in deduped_items},
     )
 
+    sorted_valid_items = sorted(
+        valid_items,
+        key=lambda item: (float(item["price"]), str(item.get("item_id") or "")),
+    )
+    top_valid_items = [
+        ValidMarketItem(
+            item_id=str(item.get("item_id") or ""),
+            title=str(item.get("title") or ""),
+            price=float(item["price"]),
+            seller=str(item.get("seller") or ""),
+            publish_time=str(item.get("publish_time") or ""),
+            region=str(item.get("region") or ""),
+            link=str(item.get("link") or ""),
+        )
+        for item in sorted_valid_items[:DEFAULT_VALID_ITEMS_LIMIT]
+    ]
+
     return KeywordArbitrageReport(
         keyword=keyword,
         snapshot_source=snapshot_source,
@@ -829,6 +930,7 @@ def analyze_keyword_arbitrage(
         estimated_net_profit=estimated_net_profit,
         verdict=verdict,
         verdict_reason=verdict_reason,
+        valid_items=top_valid_items,
         rejected_items=rejected_items,
         urgent_drops=urgent_drops,
     )

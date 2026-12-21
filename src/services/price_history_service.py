@@ -191,9 +191,9 @@ def load_price_snapshots(keyword: str) -> list[dict]:
     return snapshots
 
 
-def delete_price_snapshots(keyword: str) -> int:
-    bootstrap_sqlite_storage()
-    with sqlite_connection() as conn:
+def delete_price_snapshots(keyword: str, *, db_path: Optional[str] = None) -> int:
+    bootstrap_sqlite_storage(db_path)
+    with sqlite_connection(db_path) as conn:
         cursor = conn.execute(
             "DELETE FROM price_snapshots WHERE keyword_slug = ?",
             (normalize_keyword_slug(keyword),),
