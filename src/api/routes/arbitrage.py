@@ -12,7 +12,7 @@ import os
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -43,6 +43,8 @@ from src.services.arbitrage_service import (
     build_snipe_criteria_path,
     build_snipe_task_create,
     build_snipe_task_name,
+    build_staggered_sampling_cron,
+    build_staggered_snipe_cron,
     get_sampling_cooldown_remaining_minutes,
     list_arbitrage_keywords,
     load_sampling_snapshots,
@@ -478,6 +480,19 @@ async def get_arbitrage_detail(
     )
 
 
+def _pick_next_free_slot(
+    used_crons: set[str],
+    cron_builder: Callable[[int], str],
+    *,
+    max_search: int = 64,
+) -> int:
+    """寻找第一个未与现有任务 Cron 重复的错峰槽位，防止删除早期任务后再新增时撞车。"""
+    for slot in range(max_search):
+        if cron_builder(slot) not in used_crons:
+            return slot
+    return len(used_crons)
+
+
 @router.post("/seed", response_model=dict)
 async def seed_arbitrage_keywords(
     payload: SeedArbitrageRequest,
@@ -501,9 +516,11 @@ async def seed_arbitrage_keywords(
         raise HTTPException(status_code=400, detail="请至少输入一个有效的选品关键词。")
 
     existing_tasks = await task_service.get_all_tasks()
-    sampling_slot = sum(
-        1 for t in existing_tasks if t.task_name.startswith(MARKET_SAMPLING_PREFIX)
-    )
+    used_sampling_crons = {
+        t.cron
+        for t in existing_tasks
+        if t.task_name.startswith(MARKET_SAMPLING_PREFIX) and t.cron
+    }
 
     # 整批预检：全部合法后再写入，避免半截入库
     planned_ops: list[tuple[str, Optional[Task], Any]] = []
@@ -513,10 +530,12 @@ async def seed_arbitrage_keywords(
             planned_ops.append(("skip", existing, kw))
             continue
 
-        slot = sampling_slot
-        if existing is None:
-            sampling_slot += 1
         effective_cron = payload.cron or (existing.cron if existing is not None else None)
+        slot = (
+            _pick_next_free_slot(used_sampling_crons, build_staggered_sampling_cron)
+            if effective_cron is None
+            else 0
+        )
         try:
             task_create = build_sampling_task_create(
                 kw,
@@ -527,6 +546,9 @@ async def seed_arbitrage_keywords(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if task_create.cron:
+            used_sampling_crons.add(task_create.cron)
 
         planned_ops.append(
             ("update" if existing is not None else "create", existing, task_create)
@@ -676,13 +698,11 @@ async def promote_arbitrage_keyword(
     snipe_tasks = [
         t for t in existing_tasks if t.task_name.startswith(SNIPE_TASK_PREFIX)
     ]
-    if existing_snipe is None:
-        resolved_slot = len(snipe_tasks)
-    else:
-        resolved_slot = next(
-            (idx for idx, t in enumerate(snipe_tasks) if t.id == existing_snipe.id),
-            0,
-        )
+    used_snipe_crons = {
+        t.cron
+        for t in snipe_tasks
+        if t.cron and (existing_snipe is None or t.id != existing_snipe.id)
+    }
 
     if payload.account_state_file is not None:
         resolved_account = payload.account_state_file.strip() or None
@@ -695,6 +715,34 @@ async def promote_arbitrage_keyword(
 
     criteria_path = build_snipe_criteria_path(report.keyword, prompts_dir=prompts_dir)
     try:
+        if payload.cron:
+            resolved_slot = 0
+        elif existing_snipe is not None:
+            candidate_slot = next(
+                (idx for idx, t in enumerate(snipe_tasks) if t.id == existing_snipe.id),
+                0,
+            )
+            candidate_cron = build_staggered_snipe_cron(
+                candidate_slot,
+                interval_minutes=payload.interval_minutes,
+            )
+            resolved_slot = (
+                candidate_slot
+                if candidate_cron not in used_snipe_crons
+                else _pick_next_free_slot(
+                    used_snipe_crons,
+                    lambda s: build_staggered_snipe_cron(
+                        s, interval_minutes=payload.interval_minutes
+                    ),
+                )
+            )
+        else:
+            resolved_slot = _pick_next_free_slot(
+                used_snipe_crons,
+                lambda s: build_staggered_snipe_cron(
+                    s, interval_minutes=payload.interval_minutes
+                ),
+            )
         task_create = build_snipe_task_create(
             report,
             criteria_file=criteria_path,

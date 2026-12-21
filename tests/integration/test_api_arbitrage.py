@@ -457,3 +457,25 @@ def test_promote_force_gate_idempotent_update_and_delete_snapshot_protection(arb
     assert r_del_orphan.status_code == 200
     assert r_del_orphan.json()["deleted_snapshots"] == 1
 
+
+def test_seed_avoids_cron_collision_after_deleting_earlier_task(arb_context):
+    client = arb_context["client"]
+
+    # 先创建 A（slot 0）和 B（slot 1）
+    r1 = client.post("/api/arbitrage/seed", json={"keywords": ["kw a", "kw b"]})
+    assert r1.status_code == 200
+    cron_a = r1.json()["created"][0]["cron"]
+    cron_b = r1.json()["created"][1]["cron"]
+    assert cron_a != cron_b
+
+    # 删除 A 后再新增 C，C 应复用空出的 slot 0 而不会与 B 撞在同一分钟
+    r_del = client.delete("/api/arbitrage/keyword", params={"keyword": "kw a"})
+    assert r_del.status_code == 200
+
+    r2 = client.post("/api/arbitrage/seed", json={"keywords": ["kw c"]})
+    assert r2.status_code == 200
+    cron_c = r2.json()["created"][0]["cron"]
+    assert cron_c != cron_b
+    assert cron_c == cron_a
+
+
