@@ -53,6 +53,7 @@ from src.services.process_service import ProcessService
 from src.services.scheduler_service import SchedulerService
 from src.services.task_payloads import serialize_task
 from src.services.task_service import TaskService
+from src.utils import resolve_task_log_path
 
 router = APIRouter(prefix="/api/arbitrage", tags=["arbitrage"])
 
@@ -70,7 +71,11 @@ class SeedArbitrageRequest(BaseModel):
 
 class SampleOnceRequest(BaseModel):
     keyword: str
-    cooldown_minutes: int = DEFAULT_SAMPLING_COOLDOWN_MINUTES
+    cooldown_minutes: int = Field(
+        default=DEFAULT_SAMPLING_COOLDOWN_MINUTES,
+        ge=1,
+        le=1440,
+    )
 
 
 class PromoteArbitrageRequest(BaseModel):
@@ -324,6 +329,9 @@ def _serialize_report_row(
         "snipe_enabled": snipe_task.enabled if snipe_task else False,
         "snipe_max_price": snipe_task.max_price if snipe_task else None,
         "snipe_cron": snipe_task.cron if snipe_task else None,
+        "snipe_account_state_file": (
+            snipe_task.account_state_file if snipe_task else None
+        ),
         "any_task_running": any_task_running,
     }
     if include_items:
@@ -665,9 +673,16 @@ async def promote_arbitrage_keyword(
     existing_tasks = await task_service.get_all_tasks()
     existing_snipe = _find_snipe_task(existing_tasks, clean_kw)
     sampling_task = _find_sampling_task(existing_tasks, clean_kw)
-    snipe_slot = sum(
-        1 for t in existing_tasks if t.task_name.startswith(SNIPE_TASK_PREFIX)
-    )
+    snipe_tasks = [
+        t for t in existing_tasks if t.task_name.startswith(SNIPE_TASK_PREFIX)
+    ]
+    if existing_snipe is None:
+        resolved_slot = len(snipe_tasks)
+    else:
+        resolved_slot = next(
+            (idx for idx, t in enumerate(snipe_tasks) if t.id == existing_snipe.id),
+            0,
+        )
 
     if payload.account_state_file is not None:
         resolved_account = payload.account_state_file.strip() or None
@@ -683,9 +698,7 @@ async def promote_arbitrage_keyword(
         task_create = build_snipe_task_create(
             report,
             criteria_file=criteria_path,
-            slot_index=(
-                snipe_slot if existing_snipe is None else max(0, snipe_slot - 1)
-            ),
+            slot_index=resolved_slot,
             interval_minutes=payload.interval_minutes,
             account_state_file=resolved_account,
             cron=payload.cron,
@@ -751,13 +764,28 @@ async def remove_arbitrage_keyword(
     db_path = _resolve_db_path(task_service)
     tasks = await task_service.get_all_tasks()
     sampling_task = _find_sampling_task(tasks, clean_kw)
-    snapshots, _ = load_sampling_snapshots(clean_kw, db_path=db_path)
+    _, snapshot_source = load_sampling_snapshots(clean_kw, db_path=db_path)
+    has_snapshots = snapshot_source != "empty"
 
-    if sampling_task is None and not snapshots:
+    if sampling_task is None and not has_snapshots:
         raise HTTPException(
             status_code=404,
             detail=f"未找到关键词 '{clean_kw}' 的采样任务或行情快照。",
         )
+
+    target_slug = normalize_keyword_slug(clean_kw)
+    if sampling_task is None:
+        other_in_use = any(
+            normalize_keyword_slug(t.keyword) == target_slug for t in tasks
+        )
+        if other_in_use:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"关键词 '{clean_kw}' 的采样任务已移除，但仍有同名 [蹲货狙击] 或监控任务在用，"
+                    "请先在「任务管理」中删除关联任务后再清理快照。"
+                ),
+            )
 
     deleted_sampling_task = False
     if sampling_task is not None and sampling_task.id is not None:
@@ -765,9 +793,14 @@ async def remove_arbitrage_keyword(
         await process_service.stop_task(sampling_task.id)
         deleted_sampling_task = await task_service.delete_task(sampling_task.id)
         await _reload_scheduler_and_notify(task_service, scheduler_service)
+        with contextlib.suppress(OSError):
+            log_file_path = resolve_task_log_path(
+                sampling_task.id, sampling_task.task_name
+            )
+            if os.path.exists(log_file_path):
+                os.remove(log_file_path)
 
     remaining_tasks = await task_service.get_all_tasks()
-    target_slug = normalize_keyword_slug(clean_kw)
     still_in_use = any(
         normalize_keyword_slug(t.keyword) == target_slug for t in remaining_tasks
     )

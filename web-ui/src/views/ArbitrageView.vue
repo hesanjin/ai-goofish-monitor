@@ -69,10 +69,14 @@ const error = ref<string | null>(null)
 const leaderboard = ref<ArbitrageLeaderboardResponse | null>(null)
 const accounts = ref<AccountItem[]>([])
 
-// 可动态调整的比价核算参数
-const marginPercent = ref<number>(18)
-const frictionFee = ref<number>(30)
-const windowDays = ref<number>(3)
+// 可动态调整的比价核算参数（shadcn Input 不支持 v-model.number 修饰符，统一按 string | number 绑定并显式解析）
+const marginPercent = ref<number | string>(18)
+const frictionFee = ref<number | string>(30)
+const windowDays = ref<number | string>(3)
+
+// 防并发请求乱序覆盖的递增序号
+let leaderboardRequestSeq = 0
+let detailRequestSeq = 0
 
 // 行级防重入状态
 const samplingKeyword = ref<string | null>(null)
@@ -83,7 +87,7 @@ const isDeleting = ref(false)
 // 添加选品词弹窗
 const isSeedDialogOpen = ref(false)
 const seedKeywordsText = ref('')
-const seedMaxPages = ref<number>(2)
+const seedMaxPages = ref<number | string>(2)
 const seedAccount = ref<string>(AUTO_ACCOUNT_VALUE)
 const seedUpdateExisting = ref(false)
 
@@ -97,7 +101,7 @@ const detailTab = ref<'valid' | 'rejected'>('valid')
 // 转蹲货弹窗
 const isPromoteDialogOpen = ref(false)
 const promoteTarget = ref<ArbitrageLeaderboardRow | null>(null)
-const promoteIntervalMinutes = ref<number>(20)
+const promoteIntervalMinutes = ref<number | string>(20)
 const promoteAccount = ref<string>(AUTO_ACCOUNT_VALUE)
 const promoteForceConfirmed = ref(false)
 
@@ -114,22 +118,32 @@ const cliLockActive = computed(() => leaderboard.value?.cli_lock_active ?? false
 const goCount = computed(() => items.value.filter((item) => item.verdict === 'GO').length)
 const snipingCount = computed(() => items.value.filter((item) => item.snipe_task_id !== null).length)
 
+function parseOptionalNumber(raw: number | string): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null
+  }
+  const text = String(raw).trim()
+  if (!text) return null
+  const num = Number(text)
+  return Number.isFinite(num) ? num : null
+}
+
 const normalizedMargin = computed(() => {
-  const num = Number(marginPercent.value)
-  if (!Number.isFinite(num)) return 0.18
+  const num = parseOptionalNumber(marginPercent.value)
+  if (num === null) return 0.18
   return Math.max(0, Math.min(0.85, num / 100))
 })
 
 const normalizedFee = computed(() => {
-  const num = Number(frictionFee.value)
-  if (!Number.isFinite(num) || num < 0) return 30
+  const num = parseOptionalNumber(frictionFee.value)
+  if (num === null || num < 0) return 30
   return num
 })
 
 const normalizedWindowDays = computed(() => {
-  const num = Math.round(Number(windowDays.value))
-  if (!Number.isFinite(num) || num < 1) return 3
-  return Math.min(90, num)
+  const num = parseOptionalNumber(windowDays.value)
+  if (num === null || Math.round(num) < 1) return 3
+  return Math.min(90, Math.round(num))
 })
 
 function buildQueryParams() {
@@ -150,6 +164,31 @@ function getDefaultAccountSelection(preferred?: string | null): string {
   return AUTO_ACCOUNT_VALUE
 }
 
+function inferSnipeIntervalMinutes(cron: string | null | undefined): number {
+  if (!cron) return 20
+  const minuteField = cron.trim().split(/\s+/)[0] || ''
+  if (minuteField.startsWith('*/')) {
+    const step = Number(minuteField.slice(2))
+    if (Number.isInteger(step) && step >= 15 && step <= 60) return step
+  }
+  const parts = minuteField
+    .split(',')
+    .map((part) => Number(part))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < 60)
+  if (parts.length >= 2) {
+    const step = parts[1]! - parts[0]!
+    if (step >= 15 && step <= 60) return step
+  }
+  if (parts.length === 1) {
+    return 60
+  }
+  return 20
+}
+
+function isSafeExternalLink(url: string | null | undefined): boolean {
+  return Boolean(url && /^https?:\/\//i.test(url.trim()))
+}
+
 async function fetchAccounts() {
   try {
     accounts.value = await listAccounts()
@@ -159,22 +198,29 @@ async function fetchAccounts() {
 }
 
 async function fetchLeaderboard(options?: { silent?: boolean }) {
+  const seq = ++leaderboardRequestSeq
   if (!options?.silent) {
     isLoading.value = true
   }
   error.value = null
   try {
-    leaderboard.value = await getArbitrageLeaderboard(buildQueryParams())
+    const data = await getArbitrageLeaderboard(buildQueryParams())
+    if (seq !== leaderboardRequestSeq) return
+    leaderboard.value = data
   } catch (e) {
+    if (seq !== leaderboardRequestSeq) return
     error.value = (e as Error).message || '加载选品比价榜失败'
   } finally {
-    if (!options?.silent) {
+    if (seq === leaderboardRequestSeq) {
       isLoading.value = false
     }
   }
 }
 
-function openSeedDialog() {
+async function openSeedDialog() {
+  if (accounts.value.length === 0) {
+    await fetchAccounts()
+  }
   seedKeywordsText.value = ''
   seedMaxPages.value = 2
   seedUpdateExisting.value = false
@@ -200,7 +246,8 @@ async function handleSeedSubmit() {
     return
   }
 
-  const pages = Math.round(Number(seedMaxPages.value))
+  const parsedPages = parseOptionalNumber(seedMaxPages.value)
+  const pages = parsedPages === null ? NaN : Math.round(parsedPages)
   if (!Number.isFinite(pages) || pages < 1 || pages > 5) {
     toast({
       title: '采样页数超出护号安全范围',
@@ -238,6 +285,10 @@ function canSampleRow(row: ArbitrageLeaderboardRow): boolean {
   if (row.cooldown_remaining_minutes > 0) return false
   if (samplingKeyword.value !== null) return false
   return true
+}
+
+function canDeleteRow(row: ArbitrageLeaderboardRow): boolean {
+  return !(row.sampling_task_id === null && row.snipe_task_id !== null)
 }
 
 function getSampleButtonLabel(row: ArbitrageLeaderboardRow): string {
@@ -279,14 +330,18 @@ async function handleSampleOnce(row: ArbitrageLeaderboardRow) {
 }
 
 async function openDetailDialog(row: ArbitrageLeaderboardRow) {
+  const seq = ++detailRequestSeq
   detailKeyword.value = row.keyword
   detailData.value = null
   detailTab.value = 'valid'
   isDetailDialogOpen.value = true
   isDetailLoading.value = true
   try {
-    detailData.value = await getArbitrageDetail(row.keyword, buildQueryParams())
+    const data = await getArbitrageDetail(row.keyword, buildQueryParams())
+    if (seq !== detailRequestSeq) return
+    detailData.value = data
   } catch (e) {
+    if (seq !== detailRequestSeq) return
     toast({
       title: '加载诊断明细失败',
       description: (e as Error).message,
@@ -294,7 +349,9 @@ async function openDetailDialog(row: ArbitrageLeaderboardRow) {
     })
     isDetailDialogOpen.value = false
   } finally {
-    isDetailLoading.value = false
+    if (seq === detailRequestSeq) {
+      isDetailLoading.value = false
+    }
   }
 }
 
@@ -309,7 +366,7 @@ function hasPriceDrift(row: ArbitrageLeaderboardRow): boolean {
   return currentMax !== row.recommended_max_price
 }
 
-function openPromoteDialog(row: ArbitrageLeaderboardRow) {
+async function openPromoteDialog(row: ArbitrageLeaderboardRow) {
   if (!canOpenPromote(row)) {
     toast({
       title: '暂无可用价格分位',
@@ -318,9 +375,14 @@ function openPromoteDialog(row: ArbitrageLeaderboardRow) {
     })
     return
   }
+  if (accounts.value.length === 0) {
+    await fetchAccounts()
+  }
   promoteTarget.value = row
-  promoteIntervalMinutes.value = 20
-  promoteAccount.value = getDefaultAccountSelection(row.sampling_account_state_file)
+  promoteIntervalMinutes.value = inferSnipeIntervalMinutes(row.snipe_cron)
+  promoteAccount.value = getDefaultAccountSelection(
+    row.snipe_account_state_file ?? row.sampling_account_state_file,
+  )
   promoteForceConfirmed.value = false
   isPromoteDialogOpen.value = true
 }
@@ -337,7 +399,8 @@ const canConfirmPromote = computed(() => {
 
 async function handlePromoteSubmit() {
   if (!promoteTarget.value || !canConfirmPromote.value) return
-  const interval = Math.round(Number(promoteIntervalMinutes.value))
+  const parsedInterval = parseOptionalNumber(promoteIntervalMinutes.value)
+  const interval = parsedInterval === null ? NaN : Math.round(parsedInterval)
   if (!Number.isFinite(interval) || interval < 15 || interval > 60) {
     toast({
       title: '轮询间隔超出安全范围',
@@ -375,6 +438,7 @@ async function handlePromoteSubmit() {
 }
 
 function openDeleteDialog(row: ArbitrageLeaderboardRow) {
+  if (!canDeleteRow(row)) return
   deleteTarget.value = row
   isDeleteDialogOpen.value = true
 }
@@ -576,7 +640,7 @@ onUnmounted(() => {
               <Label for="arb-margin">目标毛利率 (%)</Label>
               <Input
                 id="arb-margin"
-                v-model.number="marginPercent"
+                v-model="marginPercent"
                 type="number"
                 min="0"
                 max="85"
@@ -589,7 +653,7 @@ onUnmounted(() => {
               <Label for="arb-fee">双向邮费与摩擦 (¥)</Label>
               <Input
                 id="arb-fee"
-                v-model.number="frictionFee"
+                v-model="frictionFee"
                 type="number"
                 min="0"
                 step="5"
@@ -601,7 +665,7 @@ onUnmounted(() => {
               <Label for="arb-window">行情窗口 (天)</Label>
               <Input
                 id="arb-window"
-                v-model.number="windowDays"
+                v-model="windowDays"
                 type="number"
                 min="1"
                 max="90"
@@ -763,7 +827,12 @@ onUnmounted(() => {
                       size="sm"
                       variant="ghost"
                       class="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                      title="移除候选词及无引用快照"
+                      :disabled="!canDeleteRow(row)"
+                      :title="
+                        canDeleteRow(row)
+                          ? '移除候选词及无引用快照'
+                          : '该词仍有 [蹲货狙击] 任务在用，请先在「任务管理」删除蹲货任务后再清理快照'
+                      "
                       @click="openDeleteDialog(row)"
                     >
                       <Trash2 class="h-3.5 w-3.5" />
@@ -823,7 +892,7 @@ onUnmounted(() => {
                 </TableCell>
                 <TableCell class="text-right">
                   <a
-                    v-if="drop.link"
+                    v-if="isSafeExternalLink(drop.link)"
                     :href="drop.link"
                     target="_blank"
                     rel="noopener noreferrer"
@@ -868,7 +937,7 @@ onUnmounted(() => {
               <Label for="seed-pages">单次采样页数 (1~5)</Label>
               <Input
                 id="seed-pages"
-                v-model.number="seedMaxPages"
+                v-model="seedMaxPages"
                 type="number"
                 min="1"
                 max="5"
@@ -1006,7 +1075,7 @@ onUnmounted(() => {
                       </TableCell>
                       <TableCell class="text-right">
                         <a
-                          v-if="item.link"
+                          v-if="isSafeExternalLink(item.link)"
                           :href="item.link"
                           target="_blank"
                           rel="noopener noreferrer"
@@ -1121,7 +1190,7 @@ onUnmounted(() => {
               <Label for="promote-interval">轮询间隔分钟 (15~60)</Label>
               <Input
                 id="promote-interval"
-                v-model.number="promoteIntervalMinutes"
+                v-model="promoteIntervalMinutes"
                 type="number"
                 min="15"
                 max="60"

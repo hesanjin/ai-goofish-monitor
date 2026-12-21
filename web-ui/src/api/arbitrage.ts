@@ -74,6 +74,7 @@ export interface ArbitrageLeaderboardRow {
   snipe_enabled: boolean
   snipe_max_price: string | null
   snipe_cron: string | null
+  snipe_account_state_file: string | null
   any_task_running: boolean
 }
 

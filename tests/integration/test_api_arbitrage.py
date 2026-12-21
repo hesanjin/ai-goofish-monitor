@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 
 from src.api import dependencies as deps
 from src.api.routes import arbitrage
-from src.domain.models.task import TaskUpdate
 from src.failure_guard import FailureGuard
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
 from src.infrastructure.persistence.sqlite_connection import sqlite_connection
@@ -299,10 +298,17 @@ def test_sample_once_guards_concurrency_cooldown_account_and_failure_guard(arb_c
     assert r_ok.status_code == 200
     assert len(arb_context["process_service"].started) == 1
 
-    # 任意任务运行中，即使另一个词已过冷却也不允许并发启动 -> 409
-    r_busy = client.post(
+    # 冷却参数不允许 <= 0 绕过防刷保护 -> 422
+    r_bad_cool = client.post(
         "/api/arbitrage/sample-once",
         json={"keyword": "iphone se3 128g", "cooldown_minutes": 0},
+    )
+    assert r_bad_cool.status_code == 422
+
+    # 任意任务运行中，其他词也不允许并发启动 -> 409
+    r_busy = client.post(
+        "/api/arbitrage/sample-once",
+        json={"keyword": "iphone se3 128g"},
     )
     assert r_busy.status_code == 409
     assert "正在运行" in r_busy.json()["detail"]
@@ -338,23 +344,37 @@ def test_promote_force_gate_idempotent_update_and_delete_snapshot_protection(arb
     )
     assert r_bad_int.status_code == 400
 
-    # 勾选 force=true 允许强转蹲货
+    # 勾选 force=true 允许强转蹲货（占 slot 0）
     r_force = client.post(
         "/api/arbitrage/promote",
-        json={"keyword": "ricoh gr3x", "force": True, "interval_minutes": 25},
+        json={"keyword": "ricoh gr3x", "force": True, "interval_minutes": 20},
     )
     assert r_force.status_code == 200
     assert r_force.json()["action"] == "created"
     assert Path(r_force.json()["criteria_file"]).exists()
+    ricoh_initial_cron = r_force.json()["task"]["cron"]
 
-    # GO 词正常转蹲货，且第二次 promote 幂等更新价格线与描述
+    # GO 词正常转蹲货（占 slot 1）
     r_go = client.post(
         "/api/arbitrage/promote",
         json={"keyword": "iphone se3 128g", "interval_minutes": 20, "margin": 0.18},
     )
     assert r_go.status_code == 200
     first_max = int(r_go.json()["task"]["max_price"])
+    se3_cron = r_go.json()["task"]["cron"]
+    assert ricoh_initial_cron != se3_cron
 
+    # 更新第 1 个蹲货任务（slot 0）时，必须保留其原有 slot 0 错峰，不能与 slot 1 撞车
+    r_force_update = client.post(
+        "/api/arbitrage/promote",
+        json={"keyword": "ricoh gr3x", "force": True, "interval_minutes": 20},
+    )
+    assert r_force_update.status_code == 200
+    assert r_force_update.json()["action"] == "updated"
+    assert r_force_update.json()["task"]["cron"] == ricoh_initial_cron
+    assert r_force_update.json()["task"]["cron"] != se3_cron
+
+    # 第二次 promote 幂等更新价格线与描述
     r_go_update = client.post(
         "/api/arbitrage/promote",
         json={"keyword": "iphone se3 128g", "interval_minutes": 30, "margin": 0.25},
@@ -363,13 +383,14 @@ def test_promote_force_gate_idempotent_update_and_delete_snapshot_protection(arb
     assert r_go_update.json()["action"] == "updated"
     assert int(r_go_update.json()["task"]["max_price"]) < first_max
 
-    # 排行榜应返回 snipe_task_id 与 snipe_max_price
+    # 排行榜应返回 snipe_task_id、snipe_max_price 与 snipe_account_state_file
     lb_items = {
         row["keyword"]: row
         for row in client.get("/api/arbitrage/leaderboard").json()["items"]
     }
     assert lb_items["iphone se3 128g"]["snipe_task_id"] is not None
     assert lb_items["iphone se3 128g"]["snipe_max_price"] == r_go_update.json()["task"]["max_price"]
+    assert lb_items["iphone se3 128g"]["snipe_account_state_file"] == arb_context["account_file"]
 
     # 2. 移除仍有同名 [蹲货狙击] 的候选词 -> 删除采样任务但保留 price_snapshots
     r_del_protected = client.delete(
@@ -380,6 +401,14 @@ def test_promote_force_gate_idempotent_update_and_delete_snapshot_protection(arb
     assert r_del_protected.json()["deleted_sampling_task"] is True
     assert r_del_protected.json()["snapshots_preserved_for_snipe"] is True
     assert r_del_protected.json()["deleted_snapshots"] == 0
+
+    # 采样任务已删且蹲货任务仍在用快照时，再次移除应返回 409 提示先删蹲货任务
+    r_del_conflict = client.delete(
+        "/api/arbitrage/keyword",
+        params={"keyword": "iphone se3 128g"},
+    )
+    assert r_del_conflict.status_code == 409
+    assert "蹲货狙击" in r_del_conflict.json()["detail"]
 
     # 3. 移除无蹲货任务的纯废弃词 -> 连同快照一起清理干净
     client.post("/api/arbitrage/seed", json={"keywords": ["sony zv-e10"]})
@@ -404,3 +433,27 @@ def test_promote_force_gate_idempotent_update_and_delete_snapshot_protection(arb
         for row in client.get("/api/arbitrage/leaderboard").json()["items"]
     ]
     assert "sony zv-e10" not in remaining_kws
+
+    # 4. 仅剩历史 [蹲货狙击] 截断快照的僵尸词（无任何存活任务）也能被彻底清除
+    _insert_snapshots(
+        db_path,
+        [
+            {
+                "keyword": "orphan snipe kw",
+                "task_name": "[蹲货狙击] orphan snipe kw",
+                "snapshot_time": "2026-12-19T09:00:00",
+                "run_id": "old-snipe",
+                "item_id": "orphan_1",
+                "title": "残留蹲货快照商品",
+                "price": 500,
+                "seller": "u1",
+            }
+        ],
+    )
+    r_del_orphan = client.delete(
+        "/api/arbitrage/keyword",
+        params={"keyword": "orphan snipe kw"},
+    )
+    assert r_del_orphan.status_code == 200
+    assert r_del_orphan.json()["deleted_snapshots"] == 1
+
