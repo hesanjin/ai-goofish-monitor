@@ -13,6 +13,7 @@ const enUS = {
     login: 'Login',
     dashboard: 'Dashboard',
     tasks: 'Tasks',
+    arbitrage: 'Arbitrage',
     accounts: 'Accounts',
     results: 'Results',
     logs: 'Logs',
@@ -69,6 +70,7 @@ const enUS = {
   sidebar: {
     dashboard: 'Dashboard',
     tasks: 'Tasks',
+    arbitrage: 'Arbitrage',
     accounts: 'Accounts',
     results: 'Results',
     logs: 'Logs',

@@ -13,6 +13,7 @@ const zhCN = {
     login: '登录',
     dashboard: '监控概览',
     tasks: '任务管理',
+    arbitrage: '选品比价',
     accounts: '账号管理',
     results: '结果查看',
     logs: '运行日志',
@@ -69,6 +70,7 @@ const zhCN = {
   sidebar: {
     dashboard: '监控概览',
     tasks: '任务管理',
+    arbitrage: '选品比价',
     accounts: '账号管理',
     results: '结果查看',
     logs: '运行日志',

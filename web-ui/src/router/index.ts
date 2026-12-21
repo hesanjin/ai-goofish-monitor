@@ -29,6 +29,12 @@ const routes = [
         meta: { titleKey: 'routes.tasks', requiresAuth: true },
       },
       {
+        path: 'arbitrage',
+        name: 'Arbitrage',
+        component: () => import('@/views/ArbitrageView.vue'),
+        meta: { titleKey: 'routes.arbitrage', requiresAuth: true },
+      },
+      {
         path: 'accounts',
         name: 'Accounts',
         component: () => import('@/views/AccountsView.vue'),

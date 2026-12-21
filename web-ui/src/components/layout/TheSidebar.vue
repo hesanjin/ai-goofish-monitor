@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import { 
   LayoutDashboard, 
   ListTodo, 
+  TrendingUp,
   Users, 
   Layers, 
   Terminal, 
@@ -22,6 +23,7 @@ const { t } = useI18n()
 const navItems = computed(() => [
   { to: '/dashboard', label: t('sidebar.dashboard'), icon: LayoutDashboard },
   { to: '/tasks', label: t('sidebar.tasks'), icon: ListTodo },
+  { to: '/arbitrage', label: t('sidebar.arbitrage'), icon: TrendingUp },
   { to: '/accounts', label: t('sidebar.accounts'), icon: Users },
   { to: '/results', label: t('sidebar.results'), icon: Layers },
   { to: '/logs', label: t('sidebar.logs'), icon: Terminal },
