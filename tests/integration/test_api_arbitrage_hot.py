@@ -168,3 +168,108 @@ def test_hot_settings_and_plan_endpoints(hot_context):
     assert plan_data["plan_date"] == "2026-12-22"
     assert plan_data["items"] == []
 
+
+def test_hot_leaderboard_empty_accumulating_ranked_and_category_filter(hot_context):
+    import json
+    from datetime import datetime, timedelta
+    from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
+    from src.infrastructure.persistence.sqlite_connection import sqlite_connection
+    from src.infrastructure.persistence.storage_names import normalize_keyword_slug
+
+    client = hot_context["client"]
+    db_path = hot_context["db_path"]
+
+    # 1. 空库
+    empty_res = client.get("/api/arbitrage/hot/leaderboard")
+    assert empty_res.status_code == 200
+    empty_data = empty_res.json()
+    assert empty_data["items"] == []
+    assert empty_data["eligible_count"] == 0
+    assert empty_data["accumulating_count"] == 0
+    assert empty_data["default_snipe_account"] == "account_2"
+    assert len(empty_data["categories"]) == 4
+
+    # 2. 导入「手机」和「游戏机」共 10 词，尚无快照 -> 全部处于积累中
+    imp = client.post(
+        "/api/arbitrage/hot/import",
+        json={"categories": ["手机", "游戏机"]},
+    )
+    assert imp.status_code == 200
+    acc_res = client.get("/api/arbitrage/hot/leaderboard")
+    assert acc_res.status_code == 200
+    acc_data = acc_res.json()
+    assert len(acc_data["items"]) == 10
+    assert acc_data["eligible_count"] == 0
+    assert acc_data["accumulating_count"] == 10
+    assert all(item["accumulating"] is True for item in acc_data["items"])
+
+    # 3. 写入两轮跨时段伪快照：iphone 13 128g（高热高增 GO）与 switch oled（平缓 GO）
+    bootstrap_sqlite_storage(db_path, legacy_config_file=None)
+    t1 = datetime(2026, 12, 20, 8, 0, 0)
+    t2 = t1 + timedelta(hours=24)
+
+    def _seed_kw(kw: str, base_price: int, w1: int, w2: int):
+        with sqlite_connection(db_path) as conn:
+            for i in range(16):
+                item_id = f"{normalize_keyword_slug(kw)}_{i}"
+                for run_id, ts, want in [("r1", t1, w1), ("r2", t2, w2)]:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO price_snapshots (
+                            keyword_slug, keyword, task_name, snapshot_time, snapshot_day,
+                            run_id, item_id, title, price, price_display, tags_json,
+                            region, seller, publish_time, link, want_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            normalize_keyword_slug(kw),
+                            kw,
+                            f"[行情采样] {kw}",
+                            ts.isoformat(timespec="seconds"),
+                            ts.date().isoformat(),
+                            run_id,
+                            item_id,
+                            f"{kw} 个人自用 无拆修 #{i}",
+                            float(base_price + i * 20),
+                            f"¥{base_price + i * 20}",
+                            json.dumps([], ensure_ascii=False),
+                            "上海",
+                            f"个人卖家_{i}",
+                            ts.strftime("%Y-%m-%d %H:%M"),
+                            f"https://www.goofish.com/item?id={item_id}",
+                            want,
+                        ),
+                    )
+            conn.commit()
+
+    _seed_kw("iphone 13 128g", 2400, 12, 32)
+    _seed_kw("switch oled", 1500, 5, 7)
+
+    ranked_res = client.get("/api/arbitrage/hot/leaderboard", params={"window_days": 7})
+    assert ranked_res.status_code == 200
+    ranked = ranked_res.json()
+    assert ranked["eligible_count"] == 2
+    assert ranked["accumulating_count"] == 8
+    assert ranked["items"][0]["keyword"] == "iphone 13 128g"
+    assert ranked["items"][0]["category"] == "手机"
+    assert ranked["items"][0]["accumulating"] is False
+    assert ranked["items"][0]["hot_score"] > ranked["items"][1]["hot_score"]
+    assert ranked["items"][1]["keyword"] == "switch oled"
+    assert ranked["items"][1]["category"] == "游戏机"
+
+    # 4. 子品类过滤：仅保留「手机」（5 词，其中 1 个已出榜，4 个积累中）
+    phone_res = client.get(
+        "/api/arbitrage/hot/leaderboard",
+        params={"category": "手机", "window_days": 7},
+    )
+    assert phone_res.status_code == 200
+    phone_data = phone_res.json()
+    assert phone_data["selected_category"] == "手机"
+    assert len(phone_data["items"]) == 5
+    assert phone_data["eligible_count"] == 1
+    assert phone_data["accumulating_count"] == 4
+    assert all(item["category"] == "手机" for item in phone_data["items"])
+    # 过滤不改变全局分位计算出来的 hot_score
+    assert phone_data["items"][0]["hot_score"] == ranked["items"][0]["hot_score"]
+
+

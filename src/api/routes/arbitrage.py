@@ -30,6 +30,8 @@ from src.infrastructure.persistence.sqlite_connection import get_database_path
 from src.infrastructure.persistence.storage_names import normalize_keyword_slug
 from src.services.arbitrage_hot_catalog import (
     DEFAULT_HOT_SAMPLING_ACCOUNT,
+    DEFAULT_SNIPE_ACCOUNT,
+    build_catalog_category_map,
     get_catalog_keywords,
     list_catalog_categories,
     resolve_account_state_file,
@@ -39,6 +41,10 @@ from src.services.arbitrage_hot_planner import (
     get_daily_hot_plan,
     load_hot_settings,
     save_hot_settings,
+)
+from src.services.arbitrage_hot_service import (
+    KeywordHotEntry,
+    build_hot_leaderboard,
 )
 from src.services.arbitrage_service import (
     ArbitrageConfig,
@@ -1058,5 +1064,169 @@ async def get_hot_daily_plan(
 
     db_path = _resolve_db_path(task_service)
     return get_daily_hot_plan(plan_date, db_path=db_path)
+
+
+def _serialize_hot_row(
+    entry: KeywordHotEntry,
+    *,
+    sampling_task: Optional[Task],
+    snipe_task: Optional[Task],
+    running_ids: set[int],
+    cooldown_remaining_minutes: int,
+) -> dict[str, Any]:
+    report = entry.report
+    is_sampling_running = bool(
+        sampling_task is not None
+        and sampling_task.id is not None
+        and (sampling_task.is_running or sampling_task.id in running_ids)
+    )
+    return {
+        "keyword": entry.keyword,
+        "category": entry.category,
+        "run_count": entry.run_count,
+        "run_span_hours": entry.run_span_hours,
+        "accumulating": entry.accumulating,
+        "accumulating_reason": entry.accumulating_reason,
+        "want_sample_count": entry.want_sample_count,
+        "want_data_missing": entry.want_data_missing,
+        "heat_median": entry.heat_median,
+        "hot_item_ratio": entry.hot_item_ratio,
+        "growth_per_day": entry.growth_per_day,
+        "growing_item_ratio": entry.growing_item_ratio,
+        "comparable_item_count": entry.comparable_item_count,
+        "new_listing_72h": entry.new_listing_72h,
+        "vanish_rate": entry.vanish_rate,
+        "hot_score": entry.hot_score,
+        "hot_unprofitable": entry.hot_unprofitable,
+        "profit_warning": entry.profit_warning,
+        # 联动套利行情字段
+        "verdict": report.verdict,
+        "verdict_reason": report.verdict_reason,
+        "latest_snapshot_at": report.latest_snapshot_at,
+        "raw_item_count": report.raw_item_count,
+        "valid_item_count": report.valid_item_count,
+        "p25": report.p25,
+        "p40": report.p40,
+        "p50": report.p50,
+        "dispersion_ratio": report.dispersion_ratio,
+        "recommended_min_price": report.recommended_min_price,
+        "recommended_max_price": report.recommended_max_price,
+        "estimated_net_profit": report.estimated_net_profit,
+        # 关联任务态
+        "sampling_task_id": sampling_task.id if sampling_task else None,
+        "sampling_enabled": sampling_task.enabled if sampling_task else False,
+        "is_sampling_running": is_sampling_running,
+        "cooldown_remaining_minutes": cooldown_remaining_minutes,
+        "snipe_task_id": snipe_task.id if snipe_task else None,
+        "snipe_enabled": snipe_task.enabled if snipe_task else False,
+        "snipe_max_price": snipe_task.max_price if snipe_task else None,
+        "snipe_cron": snipe_task.cron if snipe_task else None,
+        "snipe_account_state_file": (
+            snipe_task.account_state_file if snipe_task else None
+        ),
+    }
+
+
+@router.get("/hot/leaderboard", response_model=dict)
+async def get_hot_leaderboard(
+    category: Optional[str] = Query(default=None, description="按电子数码子品类过滤"),
+    window_days: int = Query(default=3, ge=1, le=90),
+    min_samples: int = Query(default=15, ge=1, le=500),
+    margin: float = Query(default=0.18, ge=0.0, lt=0.9),
+    fee: float = Query(default=30.0, ge=0.0),
+    hot_want_threshold: Optional[int] = Query(default=None, ge=1, le=10000),
+    cooldown_minutes: int = Query(default=DEFAULT_SAMPLING_COOLDOWN_MINUTES, ge=0),
+    task_service: TaskService = Depends(get_task_service),
+    process_service: ProcessService = Depends(get_process_service),
+):
+    """电子数码热销/增长排行榜（纯本地 SQLite 只读，联动 P40 锚点与净利评级）。"""
+    cfg = _build_config(
+        window_days=window_days,
+        min_samples=min_samples,
+        margin=margin,
+        fee=fee,
+    )
+    db_path = _resolve_db_path(task_service)
+    hot_settings = load_hot_settings(db_path=db_path)
+    effective_threshold = (
+        hot_want_threshold
+        if hot_want_threshold is not None
+        else hot_settings.hot_want_threshold
+    )
+
+    tasks = await task_service.get_all_tasks()
+    keywords = list_arbitrage_keywords(tasks=tasks, db_path=db_path)
+    category_map = build_catalog_category_map()
+
+    entries = build_hot_leaderboard(
+        keywords,
+        category_map=category_map,
+        config=cfg,
+        hot_want_threshold=effective_threshold,
+        db_path=db_path,
+    )
+
+    clean_category = str(category or "").strip()
+    if clean_category and clean_category.lower() != "all":
+        entries = [
+            e
+            for e in entries
+            if (e.category or "自定义") == clean_category
+        ]
+
+    any_running, running_names, running_ids = _collect_running_tasks(
+        tasks, process_service
+    )
+    cli_lock_active = _is_cli_sample_lock_held(_resolve_sample_lock_path(db_path))
+    snipe_task_count = sum(
+        1 for t in tasks if t.task_name.startswith(SNIPE_TASK_PREFIX)
+    )
+
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        sampling_task = _find_sampling_task(tasks, entry.keyword)
+        snipe_task = _find_snipe_task(tasks, entry.keyword)
+        remain_min = get_sampling_cooldown_remaining_minutes(
+            entry.keyword,
+            cooldown_minutes=cooldown_minutes,
+            db_path=db_path,
+        )
+        items.append(
+            _serialize_hot_row(
+                entry,
+                sampling_task=sampling_task,
+                snipe_task=snipe_task,
+                running_ids=running_ids,
+                cooldown_remaining_minutes=remain_min,
+            )
+        )
+
+    eligible_count = sum(1 for item in items if not item["accumulating"])
+    accumulating_count = sum(1 for item in items if item["accumulating"])
+    unprofitable_count = sum(1 for item in items if item["hot_unprofitable"])
+
+    return {
+        "items": items,
+        "categories": list_catalog_categories(),
+        "selected_category": clean_category if clean_category and clean_category.lower() != "all" else None,
+        "eligible_count": eligible_count,
+        "accumulating_count": accumulating_count,
+        "hot_unprofitable_count": unprofitable_count,
+        "snipe_task_count": snipe_task_count,
+        "default_snipe_account": DEFAULT_SNIPE_ACCOUNT,
+        "settings": hot_settings.to_dict(),
+        "any_task_running": any_running or cli_lock_active,
+        "running_task_names": running_names,
+        "cli_lock_active": cli_lock_active,
+        "config": {
+            "window_days": cfg.window_days,
+            "min_samples": cfg.min_samples,
+            "margin": cfg.target_margin,
+            "fee": cfg.friction_fee,
+            "hot_want_threshold": effective_threshold,
+            "cooldown_minutes": cooldown_minutes,
+        },
+    }
+
 
 
