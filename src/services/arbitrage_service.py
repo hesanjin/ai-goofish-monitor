@@ -1093,23 +1093,27 @@ def build_sampling_task_create(
     max_pages: int = DEFAULT_SAMPLING_MAX_PAGES,
     account_state_file: Optional[str] = None,
     cron: Optional[str] = None,
+    disable_cron: bool = False,
 ) -> TaskCreate:
-    """构造低耗拟人 [行情采样] 任务（无价格截断、零详情页、零AI、零推送、错峰Cron）。"""
+    """构造低耗拟人 [行情采样] 任务（无价格截断、零详情页、零AI、零推送；支持固定错峰或无固定Cron）。"""
     clean_keyword = str(keyword or "").strip()
     if not clean_keyword:
         raise ValueError("关键词不能为空")
     if max_pages < 1 or max_pages > 5:
         raise ValueError("出于防风控保护，采样页数建议控制在 1~5 页之间")
 
-    final_cron = cron or build_staggered_sampling_cron(slot_index)
+    final_cron = None if disable_cron else (cron or build_staggered_sampling_cron(slot_index))
     account_file = (account_state_file or "").strip() or None
+    mode_desc = (
+        "全市场行情快照采样（由每日随机计划器调度，不限价、跳过详情与卖家页、静默不通知）"
+        if disable_cron
+        else "全市场行情快照采样（不限价、跳过详情与卖家页、静默不通知）"
+    )
     return TaskCreate(
         task_name=build_sampling_task_name(clean_keyword),
         enabled=True,
         keyword=clean_keyword,
-        description=(
-            f"{MARKET_SAMPLING_PREFIX} 全市场行情快照采样（不限价、跳过详情与卖家页、静默不通知）"
-        ),
+        description=f"{MARKET_SAMPLING_PREFIX} {mode_desc}",
         analyze_images=False,
         max_pages=max_pages,
         personal_only=False,

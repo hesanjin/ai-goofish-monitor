@@ -28,6 +28,12 @@ from src.domain.models.task import Task, TaskUpdate
 from src.infrastructure.config.env_manager import env_manager
 from src.infrastructure.persistence.sqlite_connection import get_database_path
 from src.infrastructure.persistence.storage_names import normalize_keyword_slug
+from src.services.arbitrage_hot_catalog import (
+    DEFAULT_HOT_SAMPLING_ACCOUNT,
+    get_catalog_keywords,
+    list_catalog_categories,
+    resolve_account_state_file,
+)
 from src.services.arbitrage_service import (
     ArbitrageConfig,
     DEFAULT_SAMPLING_COOLDOWN_MINUTES,
@@ -90,6 +96,13 @@ class PromoteArbitrageRequest(BaseModel):
     min_samples: int = 15
     margin: float = 0.18
     fee: float = 30.0
+
+
+class ImportHotCatalogRequest(BaseModel):
+    categories: Optional[list[str]] = None
+    account: Optional[str] = None
+    max_pages: int = DEFAULT_SAMPLING_MAX_PAGES
+    update: bool = False
 
 
 def _resolve_db_path(task_service: TaskService) -> Optional[str]:
@@ -871,3 +884,90 @@ async def remove_arbitrage_keyword(
         "deleted_snapshots": deleted_snapshots,
         "snapshots_preserved_for_snipe": still_in_use,
     }
+
+
+@router.post("/hot/import", response_model=dict)
+async def import_digital_hot_catalog(
+    payload: ImportHotCatalogRequest,
+    task_service: TaskService = Depends(get_task_service),
+    scheduler_service: SchedulerService = Depends(get_scheduler_service),
+):
+    """一键幂等导入电子数码词库（默认固定绑定 account_1，无固定 Cron，由每日随机计划器调度）。"""
+    try:
+        catalog_pairs = get_catalog_keywords(payload.categories)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    account_ref = (payload.account or "").strip() or DEFAULT_HOT_SAMPLING_ACCOUNT
+    try:
+        resolved_account_file = resolve_account_state_file(
+            account_ref,
+            state_dir=_resolve_state_dir(),
+            require_exists=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    existing_tasks = await task_service.get_all_tasks()
+    planned_ops: list[tuple[str, Optional[Task], Any]] = []
+    for _, kw in catalog_pairs:
+        existing = _find_sampling_task(existing_tasks, kw)
+        if existing is not None and not payload.update:
+            planned_ops.append(("skip", existing, kw))
+            continue
+
+        try:
+            task_create = build_sampling_task_create(
+                kw,
+                max_pages=payload.max_pages,
+                account_state_file=resolved_account_file,
+                disable_cron=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        planned_ops.append(
+            ("update" if existing is not None else "create", existing, task_create)
+        )
+
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    skipped: list[str] = []
+
+    for op, existing, item in planned_ops:
+        if op == "skip":
+            skipped.append(str(item))
+            continue
+        if op == "create":
+            saved = await task_service.create_task(item)
+            created.append(serialize_task(saved, scheduler_service))
+        else:
+            assert existing is not None and existing.id is not None
+            task_update = TaskUpdate(
+                enabled=item.enabled,
+                description=item.description,
+                max_pages=item.max_pages,
+                cron=None,
+                account_state_file=item.account_state_file,
+                account_strategy="fixed",
+                keyword_rules=item.keyword_rules,
+            )
+            saved = await task_service.update_task(existing.id, task_update)
+            updated.append(serialize_task(saved, scheduler_service))
+
+    if created or updated:
+        await _reload_scheduler_and_notify(task_service, scheduler_service)
+
+    return {
+        "message": (
+            f"已导入数码热销词库：新增 {len(created)} 个，更新 {len(updated)} 个，跳过 {len(skipped)} 个"
+            f"（绑定账号 {resolved_account_file}，无固定 Cron）。"
+        ),
+        "account_state_file": resolved_account_file,
+        "categories": list_catalog_categories(),
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "total_selected": len(catalog_pairs),
+    }
+
