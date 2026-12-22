@@ -249,6 +249,22 @@ def test_settings_validation_bounds(tmp_path):
     # 休息日超范围 -> 报错
     with pytest.raises(ValueError, match="0~2"):
         validate_hot_settings(HotPlannerSettings(rest_days_per_week=3))
+    # 窗口早于 04:30 或跨过次日 04:20 -> 报错
+    with pytest.raises(ValueError, match="04:30"):
+        validate_hot_settings(
+            HotPlannerSettings(window_start="03:00", window_end="23:00")
+        )
+    with pytest.raises(ValueError, match="04:20"):
+        validate_hot_settings(
+            HotPlannerSettings(window_start="05:00", window_end="04:25")
+        )
+    # 路径穿越账号 -> 报错
+    with pytest.raises(ValueError, match="路径无效"):
+        validate_hot_settings(
+            HotPlannerSettings(sampling_account="../state/account_1.json"),
+            state_dir=str(state_dir),
+            check_account_exists=True,
+        )
     # 账号不存在 -> 报错
     with pytest.raises(ValueError, match="不存在"):
         validate_hot_settings(
@@ -299,3 +315,82 @@ def test_scheduler_reload_preserves_hot_planner_jobs(tmp_path):
     asyncio.run(scheduler.reload_jobs([cron_task]))
     assert scheduler.scheduler.get_job(HOT_PLAN_DAILY_JOB_ID) is not None
     assert scheduler.scheduler.get_job("task_99") is not None
+
+
+def test_cross_midnight_operational_date_and_window_end_deferral_cap(tmp_path):
+    from types import SimpleNamespace
+    from src.api.routes import arbitrage as arbitrage_routes
+    from src.services.arbitrage_hot_planner import (
+        SAMPLE_START_LOCK,
+        cancel_planned_keyword,
+        resolve_operational_plan_date,
+    )
+
+    # 1. 共享同一把进程内采样启动锁
+    assert arbitrage_routes._sample_start_lock is SAMPLE_START_LOCK
+
+    # 2. 00:00~04:29 仍归属前一日运行日，04:30 起切日
+    assert (
+        resolve_operational_plan_date(datetime(2026, 12, 23, 0, 15, tzinfo=SHANGHAI_TZ))
+        == "2026-12-22"
+    )
+    assert (
+        resolve_operational_plan_date(datetime(2026, 12, 23, 4, 29, tzinfo=SHANGHAI_TZ))
+        == "2026-12-22"
+    )
+    assert (
+        resolve_operational_plan_date(datetime(2026, 12, 23, 4, 30, tzinfo=SHANGHAI_TZ))
+        == "2026-12-23"
+    )
+
+    # 3. 00:55 发生并发冲突顺延 6~12 分钟会越过 01:00 窗口上限 -> 直接跳过不进入深夜
+    db_path = str(tmp_path / "midnight.db")
+    acc = tmp_path / "account_1.json"
+    acc.write_text("{}", encoding="utf-8")
+    task_service = _create_hot_tasks(db_path, str(acc), count=2)
+    save_hot_settings(
+        HotPlannerSettings(
+            daily_budget=2,
+            window_start="05:00",
+            window_end="01:00",
+            rest_days_per_week=0,
+        ),
+        db_path=db_path,
+    )
+    plan = generate_daily_hot_plan("2026-12-22", db_path=db_path, rng=random.Random(1))
+    kw0 = plan["items"][0]["keyword"]
+    kw1 = plan["items"][1]["keyword"]
+
+    process_service = FakeProcessService()
+    process_service.processes = {999: SimpleNamespace(returncode=None)}
+    late_res = asyncio.run(
+        execute_planned_sample(
+            "2026-12-22",
+            kw0,
+            task_service=task_service,
+            process_service=process_service,
+            db_path=db_path,
+            rng=random.Random(1),
+            now=datetime(2026, 12, 23, 0, 55, tzinfo=SHANGHAI_TZ),
+        )
+    )
+    assert late_res["status"] == "skipped"
+    assert "超出今日采样窗口" in late_res["note"]
+
+    # 4. 取消候选词的待执行计划项与调度 job
+    scheduler = SchedulerService(FakeProcessService())
+    scheduler.schedule_hot_plan_item(
+        "2026-12-22", kw1, datetime(2026, 12, 23, 0, 40, tzinfo=SHANGHAI_TZ)
+    )
+    cancelled = cancel_planned_keyword(
+        kw1,
+        plan_date="2026-12-22",
+        db_path=db_path,
+        scheduler_service=scheduler,
+    )
+    assert cancelled == 1
+    assert scheduler.scheduler.get_job(scheduler._hot_item_job_id("2026-12-22", kw1)) is None
+    updated_plan = get_daily_hot_plan("2026-12-22", db_path=db_path)
+    by_kw = {i["keyword"]: i for i in updated_plan["items"]}
+    assert by_kw[kw1]["status"] == "skipped"
+

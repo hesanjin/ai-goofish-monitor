@@ -1036,7 +1036,7 @@ onUnmounted(() => {
                 max="85"
                 step="1"
                 class="w-full sm:w-36"
-                @change="fetchLeaderboard()"
+                @change="refreshAll()"
               />
             </div>
             <div class="space-y-1.5">
@@ -1048,7 +1048,7 @@ onUnmounted(() => {
                 min="0"
                 step="5"
                 class="w-full sm:w-36"
-                @change="fetchLeaderboard()"
+                @change="refreshAll()"
               />
             </div>
             <div class="space-y-1.5">
@@ -1061,13 +1061,13 @@ onUnmounted(() => {
                 max="90"
                 step="1"
                 class="w-full sm:w-32"
-                @change="fetchLeaderboard()"
+                @change="refreshAll()"
               />
             </div>
           </div>
           <div class="flex items-center gap-2 text-xs text-slate-500">
             <span>纯本地 SQLite 即时重算，0 闲鱼请求</span>
-            <Button variant="secondary" size="sm" :disabled="isLoading" @click="fetchLeaderboard()">
+            <Button variant="secondary" size="sm" :disabled="isLoading || isHotLoading" @click="refreshAll()">
               应用重算
             </Button>
           </div>
@@ -1403,9 +1403,18 @@ onUnmounted(() => {
                 >
                   {{ cat.category }} ({{ cat.count }})
                 </Button>
+                <Button
+                  size="sm"
+                  :variant="hotSelectedCategory === '自定义' ? 'default' : 'outline'"
+                  @click="selectHotCategory('自定义')"
+                >
+                  自定义
+                </Button>
               </div>
               <div class="flex items-center gap-2 text-xs text-slate-500">
-                <span>高热度阈值：想要 ≥ {{ hotLeaderboard?.config.hot_want_threshold ?? 10 }}</span>
+                <span>
+                  窗口 {{ hotLeaderboard?.config.window_days ?? normalizedWindowDays }} 天 · 高热度：想要 ≥ {{ hotLeaderboard?.config.hot_want_threshold ?? 10 }}
+                </span>
                 <Button size="sm" variant="outline" @click="openHotSettingsDialog">
                   <Settings class="mr-1.5 h-3.5 w-3.5" />
                   调整设置
@@ -1513,7 +1522,13 @@ onUnmounted(() => {
                             : 'text-slate-600'
                         "
                       >
-                        {{ row.growth_per_day !== null ? `+${row.growth_per_day}/天` : '—' }}
+                        {{
+                          row.growth_per_day === null
+                            ? '—'
+                            : row.growth_per_day > 0
+                              ? `+${row.growth_per_day}/天`
+                              : `${row.growth_per_day}/天`
+                        }}
                       </div>
                       <div class="text-slate-400">
                         占比 {{ formatPercent(row.growing_item_ratio) }}
@@ -2034,7 +2049,12 @@ onUnmounted(() => {
                   <SelectValue placeholder="选择账号" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem v-if="accounts.length === 0" value="account_1">account_1</SelectItem>
+                  <SelectItem
+                    v-if="hotImportAccount && !accounts.some((acc) => acc.name === hotImportAccount)"
+                    :value="hotImportAccount"
+                  >
+                    {{ hotImportAccount }}（未导入）
+                  </SelectItem>
                   <SelectItem v-for="acc in accounts" :key="acc.name" :value="acc.name">
                     {{ acc.name }}
                   </SelectItem>
@@ -2159,7 +2179,12 @@ onUnmounted(() => {
                   <SelectValue placeholder="选择账号" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem v-if="accounts.length === 0" value="account_1">account_1</SelectItem>
+                  <SelectItem
+                    v-if="hotSettingsForm.sampling_account && !accounts.some((acc) => acc.name === hotSettingsForm.sampling_account)"
+                    :value="hotSettingsForm.sampling_account"
+                  >
+                    {{ hotSettingsForm.sampling_account }}（未导入）
+                  </SelectItem>
                   <SelectItem v-for="acc in accounts" :key="acc.name" :value="acc.name">
                     {{ acc.name }}
                   </SelectItem>

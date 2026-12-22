@@ -115,21 +115,34 @@ def resolve_account_state_file(
     state_dir: str,
     require_exists: bool = True,
 ) -> str:
-    """将账号名（如 account_1）或路径（如 state/account_1.json）解析为登录态文件路径并校验存在。"""
+    """将账号名（如 account_1）或 state_dir 内路径解析为登录态文件路径，禁止路径穿越并校验存在。"""
+    from pathlib import Path
+
     cleaned = str(account_ref or "").strip()
     if not cleaned:
         raise ValueError("必须指定热销采样绑定的闲鱼账号（例如 account_1）。")
 
-    if os.path.sep in cleaned or "/" in cleaned or cleaned.endswith(".json"):
-        candidate = cleaned
-        if not os.path.exists(candidate) and not os.path.isabs(candidate):
-            alt = os.path.join(state_dir, os.path.basename(candidate))
-            if os.path.exists(alt):
-                candidate = alt
-    else:
-        candidate = os.path.join(state_dir, f"{cleaned}.json")
+    raw_path = Path(cleaned)
+    if ".." in raw_path.parts:
+        raise ValueError(
+            f"账号路径无效（{cleaned}），仅允许选择账号目录（{state_dir}）内的 .json 登录态文件。"
+        )
 
-    if require_exists and not os.path.exists(candidate):
+    base_dir = Path(state_dir).resolve()
+    if os.path.sep in cleaned or "/" in cleaned:
+        candidate_path = raw_path.resolve()
+    elif cleaned.endswith(".json"):
+        candidate_path = (base_dir / cleaned).resolve()
+    else:
+        candidate_path = (base_dir / f"{cleaned}.json").resolve()
+
+    if base_dir not in candidate_path.parents or candidate_path.suffix.lower() != ".json":
+        raise ValueError(
+            f"账号路径无效（{cleaned}），仅允许选择账号目录（{state_dir}）内的 .json 登录态文件。"
+        )
+
+    candidate = os.path.join(state_dir, candidate_path.name)
+    if require_exists and not candidate_path.exists():
         raise ValueError(
             f"账号 '{cleaned}' 对应的登录态文件不存在（{candidate}），"
             "请先在「账号管理」中导入该账号后再操作。"

@@ -18,6 +18,7 @@ from src.services.arbitrage_hot_planner import (
     generate_daily_hot_plan,
     get_daily_hot_plan,
     mark_missed_plan_items_skipped,
+    resolve_operational_plan_date,
 )
 from src.services.price_history_service import normalize_keyword_slug
 from src.services.process_service import ProcessService
@@ -138,6 +139,14 @@ class SchedulerService:
             misfire_grace_time=300,
         )
 
+    def remove_hot_plan_item_job(self, plan_date: str, keyword: str) -> bool:
+        """移除单条热销采样一次性 job。"""
+        job_id = self._hot_item_job_id(plan_date, keyword)
+        if self.scheduler.get_job(job_id) is not None:
+            self.scheduler.remove_job(job_id)
+            return True
+        return False
+
     def remove_hot_plan_jobs(self, plan_date: str) -> int:
         """移除指定日期所有尚未触发的热销采样一次性 job。"""
         prefix = f"{HOT_PLAN_ITEM_JOB_PREFIX}{plan_date}:"
@@ -149,13 +158,13 @@ class SchedulerService:
         return removed
 
     def ensure_today_hot_plan_scheduled(self, *, now: Optional[datetime] = None) -> dict:
-        """水合或生成当日热销随机计划：已过期的标为 skipped，未过期的挂载一次性 job。"""
+        """水合或生成当前运行日热销随机计划：已过期的标为 skipped，未过期的挂载一次性 job。"""
         current_dt = (
             now.astimezone(SHANGHAI_TZ)
             if now and now.tzinfo
             else (now.replace(tzinfo=SHANGHAI_TZ) if now else datetime.now(SHANGHAI_TZ))
         )
-        today_str = current_dt.date().isoformat()
+        today_str = resolve_operational_plan_date(current_dt)
         plan = generate_daily_hot_plan(today_str, db_path=self._hot_db_path, now=current_dt)
         mark_missed_plan_items_skipped(today_str, now=current_dt, db_path=self._hot_db_path)
         plan = get_daily_hot_plan(today_str, db_path=self._hot_db_path)

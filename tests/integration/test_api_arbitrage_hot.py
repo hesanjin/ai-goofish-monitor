@@ -273,3 +273,37 @@ def test_hot_leaderboard_empty_accumulating_ranked_and_category_filter(hot_conte
     assert phone_data["items"][0]["hot_score"] == ranked["items"][0]["hot_score"]
 
 
+def test_delete_keyword_cancels_pending_hot_plan_slot(hot_context):
+    import random
+    from src.services.arbitrage_hot_planner import (
+        HotPlannerSettings,
+        generate_daily_hot_plan,
+        resolve_operational_plan_date,
+        save_hot_settings,
+    )
+
+    client = hot_context["client"]
+    db_path = hot_context["db_path"]
+
+    save_hot_settings(
+        HotPlannerSettings(rest_days_per_week=0, sampling_account="account_1"),
+        db_path=db_path,
+    )
+    imp = client.post("/api/arbitrage/hot/import", json={"categories": ["手机"]})
+    assert imp.status_code == 200
+
+    op_date = resolve_operational_plan_date()
+    plan = generate_daily_hot_plan(op_date, db_path=db_path, rng=random.Random(3))
+    assert len(plan["items"]) == 5
+    target_kw = plan["items"][0]["keyword"]
+
+    del_res = client.delete("/api/arbitrage/keyword", params={"keyword": target_kw})
+    assert del_res.status_code == 200
+
+    plan_after = client.get("/api/arbitrage/hot/plan", params={"plan_date": op_date}).json()
+    by_kw = {i["keyword"]: i for i in plan_after["items"]}
+    assert by_kw[target_kw]["status"] == "skipped"
+    assert "移除" in (by_kw[target_kw]["note"] or "")
+
+
+

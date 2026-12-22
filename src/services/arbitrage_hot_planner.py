@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -44,6 +45,9 @@ from src.services.arbitrage_service import (
 from src.services.price_history_service import normalize_keyword_slug
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+# 与手动 POST /api/arbitrage/sample-once 共享同一把进程内异步启动锁，杜绝自动计划与手动点击并发撞车
+SAMPLE_START_LOCK = asyncio.Lock()
 
 HOT_SETTINGS_METADATA_KEY = "arbitrage_hot_settings"
 HOT_PLAN_GENERATED_PREFIX = "arbitrage_hot_plan_generated:"
@@ -87,6 +91,17 @@ def _now_shanghai(now: Optional[datetime] = None) -> datetime:
     return now.astimezone(SHANGHAI_TZ)
 
 
+def resolve_operational_plan_date(now: Optional[datetime] = None) -> str:
+    """解析当前归属的计划运行日（每日 04:30 切日，00:00~04:29 仍归属前一日跨午夜窗口）。"""
+    current = _now_shanghai(now)
+    if (current.hour, current.minute) < (
+        DAILY_PLAN_GENERATION_HOUR,
+        DAILY_PLAN_GENERATION_MINUTE,
+    ):
+        return (current.date() - timedelta(days=1)).isoformat()
+    return current.date().isoformat()
+
+
 def parse_hhmm(value: str) -> tuple[int, int]:
     text = str(value or "").strip()
     match = _HHMM_RE.match(text)
@@ -117,6 +132,15 @@ def validate_hot_settings(
 ) -> HotPlannerSettings:
     if not (1 <= int(settings.daily_budget) <= 60):
         raise ValueError("每日采样预算（daily_budget）须在 1~60 之间。")
+    sh, sm = parse_hhmm(settings.window_start)
+    eh, em = parse_hhmm(settings.window_end)
+    start_total = sh * 60 + sm
+    end_total = eh * 60 + em
+    cutoff_total = DAILY_PLAN_GENERATION_HOUR * 60 + DAILY_PLAN_GENERATION_MINUTE
+    if start_total < cutoff_total:
+        raise ValueError("采样窗口开始时间须不早于每日 04:30（计划生成时刻）。")
+    if end_total <= start_total and end_total > cutoff_total - 10:
+        raise ValueError("跨午夜采样窗口结束时间须不晚于次日 04:20（避免跨过次日 04:30 切日时刻）。")
     window_minutes = compute_window_minutes(settings.window_start, settings.window_end)
     if window_minutes < MIN_WINDOW_MINUTES:
         raise ValueError("采样时间窗口至少需保留 4 小时（240 分钟）。")
@@ -339,9 +363,10 @@ def get_daily_hot_plan(
     plan_date: Optional[str] = None,
     *,
     db_path: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """查询指定日期的随机采样计划及执行摘要。"""
-    resolved_date = plan_date or _now_shanghai().date().isoformat()
+    """查询指定日期（默认当前运行日）的随机采样计划及执行摘要。"""
+    resolved_date = plan_date or resolve_operational_plan_date(now)
     bootstrap_sqlite_storage(db_path, legacy_config_file=None if db_path else "config.json")
     gen_key = f"{HOT_PLAN_GENERATED_PREFIX}{resolved_date}"
 
@@ -396,7 +421,7 @@ def generate_daily_hot_plan(
 ) -> dict[str, Any]:
     """生成指定日期的随机采样计划（幂等：同一天已生成则直接返回既有计划）。"""
     current_dt = _now_shanghai(now)
-    resolved_date_str = plan_date or current_dt.date().isoformat()
+    resolved_date_str = plan_date or resolve_operational_plan_date(current_dt)
     target_date = date.fromisoformat(resolved_date_str)
     gen_key = f"{HOT_PLAN_GENERATED_PREFIX}{resolved_date_str}"
 
@@ -506,7 +531,7 @@ def mark_missed_plan_items_skipped(
 ) -> int:
     """重启或水合计划时，将已过期的 planned 项直接标为 skipped（不补跑）。"""
     current_dt = _now_shanghai(now)
-    resolved_date = plan_date or current_dt.date().isoformat()
+    resolved_date = plan_date or resolve_operational_plan_date(current_dt)
     bootstrap_sqlite_storage(db_path, legacy_config_file=None if db_path else "config.json")
 
     updated = 0
@@ -540,6 +565,53 @@ def mark_missed_plan_items_skipped(
     return updated
 
 
+def cancel_planned_keyword(
+    keyword: str,
+    *,
+    plan_date: Optional[str] = None,
+    reason: str = "候选词已移除",
+    db_path: Optional[str] = None,
+    scheduler_service: Any = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """移除候选词时同步取消当日未执行的 planned 计划项及调度 job。"""
+    current_dt = _now_shanghai(now)
+    resolved_date = plan_date or resolve_operational_plan_date(current_dt)
+    target_slug = normalize_keyword_slug(keyword)
+    now_iso = current_dt.isoformat(timespec="seconds")
+
+    bootstrap_sqlite_storage(db_path, legacy_config_file=None if db_path else "config.json")
+    cancelled_keywords: list[str] = []
+    with sqlite_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, keyword
+            FROM arbitrage_hot_plan
+            WHERE plan_date = ? AND status = 'planned'
+            """,
+            (resolved_date,),
+        ).fetchall()
+        for row in rows:
+            if normalize_keyword_slug(str(row["keyword"])) == target_slug:
+                conn.execute(
+                    """
+                    UPDATE arbitrage_hot_plan
+                    SET status = 'skipped', note = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (reason, now_iso, row["id"]),
+                )
+                cancelled_keywords.append(str(row["keyword"]))
+        if cancelled_keywords:
+            conn.commit()
+
+    if scheduler_service is not None and hasattr(scheduler_service, "remove_hot_plan_item_job"):
+        for kw in cancelled_keywords or [keyword]:
+            with contextlib.suppress(Exception):
+                scheduler_service.remove_hot_plan_item_job(resolved_date, kw)
+    return len(cancelled_keywords)
+
+
 def pause_remaining_plan(
     plan_date: str,
     reason: str,
@@ -569,6 +641,21 @@ def pause_remaining_plan(
         with contextlib.suppress(Exception):
             scheduler_service.remove_hot_plan_jobs(plan_date)
     return int(cursor.rowcount or 0)
+
+
+def _compute_window_end_dt(plan_date: str, settings: HotPlannerSettings) -> datetime:
+    target_date = date.fromisoformat(plan_date)
+    sh, sm = parse_hhmm(settings.window_start)
+    window_start_dt = datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        sh,
+        sm,
+        tzinfo=SHANGHAI_TZ,
+    )
+    window_minutes = compute_window_minutes(settings.window_start, settings.window_end)
+    return window_start_dt + timedelta(minutes=window_minutes)
 
 
 def _is_cli_lock_held(db_path: Optional[str]) -> bool:
@@ -654,143 +741,156 @@ async def execute_planned_sample(
     now: Optional[datetime] = None,
     cooldown_minutes: int = DEFAULT_SAMPLING_COOLDOWN_MINUTES,
 ) -> dict[str, Any]:
-    """执行一条到期的每日随机采样计划（含撞车顺延、同词冷却与失败熔断）。"""
+    """执行一条到期的每日随机采样计划（共享并发启动锁，含撞车顺延、窗口护栏、同词冷却与失败熔断）。"""
     resolved_db = db_path or getattr(getattr(task_service, "repository", None), "db_path", None)
     current_dt = _now_shanghai(now)
     now_iso = current_dt.isoformat(timespec="seconds")
 
-    bootstrap_sqlite_storage(resolved_db, legacy_config_file=None if resolved_db else "config.json")
-    with sqlite_connection(resolved_db) as conn:
-        row = conn.execute(
-            """
-            SELECT *
-            FROM arbitrage_hot_plan
-            WHERE plan_date = ? AND keyword = ?
-            """,
-            (plan_date, keyword),
-        ).fetchone()
-    if row is None or str(row["status"]) != "planned":
-        return {"status": str(row["status"]) if row else "missing", "note": "无需执行"}
+    async with SAMPLE_START_LOCK:
+        bootstrap_sqlite_storage(resolved_db, legacy_config_file=None if resolved_db else "config.json")
+        with sqlite_connection(resolved_db) as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM arbitrage_hot_plan
+                WHERE plan_date = ? AND keyword = ?
+                """,
+                (plan_date, keyword),
+            ).fetchone()
+        if row is None or str(row["status"]) != "planned":
+            return {"status": str(row["status"]) if row else "missing", "note": "无需执行"}
 
-    retry_count = int(row["retry_count"] or 0)
-    tasks = await task_service.get_all_tasks()
-    target_slug = normalize_keyword_slug(keyword)
-    sampling_task = next(
-        (
-            t
-            for t in tasks
-            if str(getattr(t, "task_name", "")).startswith(MARKET_SAMPLING_PREFIX)
-            and normalize_keyword_slug(getattr(t, "keyword", "")) == target_slug
-        ),
-        None,
-    )
-    if sampling_task is None or sampling_task.id is None or not sampling_task.enabled:
-        note = "采样任务不存在或已停用"
-        _update_plan_item(
-            plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+        retry_count = int(row["retry_count"] or 0)
+        tasks = await task_service.get_all_tasks()
+        target_slug = normalize_keyword_slug(keyword)
+        sampling_task = next(
+            (
+                t
+                for t in tasks
+                if str(getattr(t, "task_name", "")).startswith(MARKET_SAMPLING_PREFIX)
+                and normalize_keyword_slug(getattr(t, "keyword", "")) == target_slug
+            ),
+            None,
         )
-        return {"status": "skipped", "note": note}
-
-    # 1. 失败保护熔断检查（验证码 / 登录失效 -> 暂停今日全部剩余计划）
-    guard = getattr(process_service, "failure_guard", None)
-    cookie_path = (sampling_task.account_state_file or "").strip() or (
-        STATE_FILE if os.path.exists(STATE_FILE) else None
-    )
-    if guard is not None:
-        decision = guard.should_skip_start(sampling_task.task_name, cookie_path=cookie_path)
-        if decision.skip:
-            paused_count = pause_remaining_plan(
-                plan_date,
-                decision.reason or "连续失败保护",
-                db_path=resolved_db,
-                scheduler_service=scheduler_service,
-                now=current_dt,
-            )
-            return {
-                "status": "paused",
-                "note": f"触发失败保护暂停今日计划：{decision.reason}",
-                "paused_count": paused_count,
-            }
-
-    # 2. 账号文件存在性检查
-    bound_file = (sampling_task.account_state_file or "").strip()
-    if bound_file and not os.path.exists(bound_file):
-        paused_count = pause_remaining_plan(
-            plan_date,
-            f"绑定账号登录态文件缺失（{bound_file}）",
-            db_path=resolved_db,
-            scheduler_service=scheduler_service,
-            now=current_dt,
-        )
-        return {"status": "paused", "note": "账号文件缺失", "paused_count": paused_count}
-
-    # 3. 并发撞车检查 -> 随机顺延 6~12 分钟，最多重试 2 次
-    if _is_cli_lock_held(resolved_db) or _has_any_running_task(tasks, process_service):
-        if retry_count < MAX_COLLISION_RETRIES:
-            generator = rng or random.Random()
-            delay_min = generator.randint(COLLISION_DEFER_MIN_MINUTES, COLLISION_DEFER_MAX_MINUTES)
-            new_dt = current_dt + timedelta(minutes=delay_min)
-            new_iso = new_dt.isoformat(timespec="seconds")
-            next_retry = retry_count + 1
-            note = f"并发冲突顺延 {delay_min} 分钟（第 {next_retry}/{MAX_COLLISION_RETRIES} 次）"
+        if sampling_task is None or sampling_task.id is None or not sampling_task.enabled:
+            note = "采样任务不存在或已停用"
             _update_plan_item(
-                plan_date,
-                keyword,
-                status="planned",
-                planned_at=new_iso,
-                retry_count=next_retry,
-                note=note,
-                now_iso=now_iso,
-                db_path=resolved_db,
+                plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
             )
-            if scheduler_service is not None and hasattr(scheduler_service, "schedule_hot_plan_item"):
-                scheduler_service.schedule_hot_plan_item(plan_date, keyword, new_dt)
-            return {"status": "deferred", "note": note, "rescheduled_at": new_iso, "retry_count": next_retry}
+            return {"status": "skipped", "note": note}
 
-        note = f"连续并发冲突超过 {MAX_COLLISION_RETRIES} 次，今日跳过"
-        _update_plan_item(
-            plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+        # 1. 失败保护熔断检查（验证码 / 登录失效 -> 暂停今日全部剩余计划）
+        guard = getattr(process_service, "failure_guard", None)
+        cookie_path = (sampling_task.account_state_file or "").strip() or (
+            STATE_FILE if os.path.exists(STATE_FILE) else None
         )
-        return {"status": "skipped", "note": note}
+        if guard is not None:
+            decision = guard.should_skip_start(sampling_task.task_name, cookie_path=cookie_path)
+            if decision.skip:
+                paused_count = pause_remaining_plan(
+                    plan_date,
+                    decision.reason or "连续失败保护",
+                    db_path=resolved_db,
+                    scheduler_service=scheduler_service,
+                    now=current_dt,
+                )
+                return {
+                    "status": "paused",
+                    "note": f"触发失败保护暂停今日计划：{decision.reason}",
+                    "paused_count": paused_count,
+                }
 
-    # 4. 同词冷却保护
-    remain_min = get_sampling_cooldown_remaining_minutes(
-        sampling_task.keyword,
-        cooldown_minutes=cooldown_minutes,
-        db_path=resolved_db,
-        now=current_dt.replace(tzinfo=None),
-    )
-    if remain_min > 0:
-        note = f"同词处于冷却期（剩余约 {remain_min} 分钟），跳过本轮"
-        _update_plan_item(
-            plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
-        )
-        return {"status": "skipped", "note": note}
-
-    # 5. 启动采样任务
-    started = await process_service.start_task(sampling_task.id, sampling_task.task_name)
-    if started:
-        note = "已按计划启动采样"
-        _update_plan_item(
-            plan_date, keyword, status="done", note=note, now_iso=now_iso, db_path=resolved_db
-        )
-        return {"status": "done", "note": note}
-
-    # 启动失败时复查失败保护是否触发
-    if guard is not None:
-        decision = guard.should_skip_start(sampling_task.task_name, cookie_path=cookie_path)
-        if decision.skip:
+        # 2. 账号文件存在性检查
+        bound_file = (sampling_task.account_state_file or "").strip()
+        if bound_file and not os.path.exists(bound_file):
             paused_count = pause_remaining_plan(
                 plan_date,
-                decision.reason or "连续失败保护",
+                f"绑定账号登录态文件缺失（{bound_file}）",
                 db_path=resolved_db,
                 scheduler_service=scheduler_service,
                 now=current_dt,
             )
-            return {"status": "paused", "note": decision.reason, "paused_count": paused_count}
+            return {"status": "paused", "note": "账号文件缺失", "paused_count": paused_count}
 
-    note = "采样进程未能启动"
-    _update_plan_item(
-        plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
-    )
-    return {"status": "skipped", "note": note}
+        # 3. 并发撞车检查 -> 随机顺延 6~12 分钟（最多重试 2 次且不得越过今日窗口结束时间）
+        if _is_cli_lock_held(resolved_db) or _has_any_running_task(tasks, process_service):
+            if retry_count < MAX_COLLISION_RETRIES:
+                generator = rng or random.Random()
+                delay_min = generator.randint(COLLISION_DEFER_MIN_MINUTES, COLLISION_DEFER_MAX_MINUTES)
+                new_dt = current_dt + timedelta(minutes=delay_min)
+                settings = load_hot_settings(db_path=resolved_db)
+                window_end_dt = _compute_window_end_dt(plan_date, settings)
+                if new_dt > window_end_dt:
+                    note = "并发顺延后超出今日采样窗口（避开深夜时段），今日跳过"
+                    _update_plan_item(
+                        plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+                    )
+                    return {"status": "skipped", "note": note}
+
+                new_iso = new_dt.isoformat(timespec="seconds")
+                next_retry = retry_count + 1
+                note = f"并发冲突顺延 {delay_min} 分钟（第 {next_retry}/{MAX_COLLISION_RETRIES} 次）"
+                _update_plan_item(
+                    plan_date,
+                    keyword,
+                    status="planned",
+                    planned_at=new_iso,
+                    retry_count=next_retry,
+                    note=note,
+                    now_iso=now_iso,
+                    db_path=resolved_db,
+                )
+                if scheduler_service is not None and hasattr(scheduler_service, "schedule_hot_plan_item"):
+                    scheduler_service.schedule_hot_plan_item(plan_date, keyword, new_dt)
+                return {"status": "deferred", "note": note, "rescheduled_at": new_iso, "retry_count": next_retry}
+
+            note = f"连续并发冲突超过 {MAX_COLLISION_RETRIES} 次，今日跳过"
+            _update_plan_item(
+                plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+            )
+            return {"status": "skipped", "note": note}
+
+        # 4. 同词冷却保护（与 scraper.py 写入快照使用同源本地时钟，避免 UTC 容器下 8 小时时差失效）
+        cooldown_now: Optional[datetime] = None
+        if now is not None:
+            cooldown_now = now.astimezone().replace(tzinfo=None) if now.tzinfo else now
+        remain_min = get_sampling_cooldown_remaining_minutes(
+            sampling_task.keyword,
+            cooldown_minutes=cooldown_minutes,
+            db_path=resolved_db,
+            now=cooldown_now,
+        )
+        if remain_min > 0:
+            note = f"同词处于冷却期（剩余约 {remain_min} 分钟），跳过本轮"
+            _update_plan_item(
+                plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+            )
+            return {"status": "skipped", "note": note}
+
+        # 5. 启动采样任务
+        started = await process_service.start_task(sampling_task.id, sampling_task.task_name)
+        if started:
+            note = "已按计划启动采样"
+            _update_plan_item(
+                plan_date, keyword, status="done", note=note, now_iso=now_iso, db_path=resolved_db
+            )
+            return {"status": "done", "note": note}
+
+        # 启动失败时复查失败保护是否触发
+        if guard is not None:
+            decision = guard.should_skip_start(sampling_task.task_name, cookie_path=cookie_path)
+            if decision.skip:
+                paused_count = pause_remaining_plan(
+                    plan_date,
+                    decision.reason or "连续失败保护",
+                    db_path=resolved_db,
+                    scheduler_service=scheduler_service,
+                    now=current_dt,
+                )
+                return {"status": "paused", "note": decision.reason, "paused_count": paused_count}
+
+        note = "采样进程未能启动"
+        _update_plan_item(
+            plan_date, keyword, status="skipped", note=note, now_iso=now_iso, db_path=resolved_db
+        )
+        return {"status": "skipped", "note": note}

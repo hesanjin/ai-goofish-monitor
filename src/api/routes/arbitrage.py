@@ -38,6 +38,8 @@ from src.services.arbitrage_hot_catalog import (
 )
 from src.services.arbitrage_hot_planner import (
     HotPlannerSettings,
+    SAMPLE_START_LOCK,
+    cancel_planned_keyword,
     get_daily_hot_plan,
     load_hot_settings,
     save_hot_settings,
@@ -77,8 +79,8 @@ from src.utils import resolve_task_log_path
 
 router = APIRouter(prefix="/api/arbitrage", tags=["arbitrage"])
 
-# 防止两个并行 sample-once 请求在 await 间隙同时通过并发检查
-_sample_start_lock = asyncio.Lock()
+# 与每日随机计划器共享同一把进程内启动锁，防止手动采样与自动计划在 await 间隙并发撞车
+_sample_start_lock = SAMPLE_START_LOCK
 
 
 class SeedArbitrageRequest(BaseModel):
@@ -877,6 +879,11 @@ async def remove_arbitrage_keyword(
         await process_service.stop_task(sampling_task.id)
         deleted_sampling_task = await task_service.delete_task(sampling_task.id)
         await _reload_scheduler_and_notify(task_service, scheduler_service)
+        cancel_planned_keyword(
+            clean_kw,
+            db_path=db_path,
+            scheduler_service=scheduler_service,
+        )
         with contextlib.suppress(OSError):
             log_file_path = resolve_task_log_path(
                 sampling_task.id, sampling_task.task_name
