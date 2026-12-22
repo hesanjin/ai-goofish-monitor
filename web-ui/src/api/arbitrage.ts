@@ -229,3 +229,195 @@ export async function deleteArbitrageKeyword(
     params: { keyword },
   })
 }
+
+// ============================================================================
+// 电子数码热销 / 增长榜 & 每日随机计划器（HOT-6）
+// ============================================================================
+
+export interface HotCatalogCategory {
+  category: string
+  keywords: string[]
+  count: number
+}
+
+export interface HotPlannerSettings {
+  daily_budget: number
+  window_start: string
+  window_end: string
+  min_gap_minutes: number
+  rest_days_per_week: number
+  max_pages: number
+  hot_want_threshold: number
+  sampling_account: string
+  high_budget_warning?: boolean
+}
+
+export interface HotLeaderboardRow {
+  keyword: string
+  category: string | null
+  run_count: number
+  run_span_hours: number
+  accumulating: boolean
+  accumulating_reason: string | null
+  want_sample_count: number
+  want_data_missing: boolean
+  heat_median: number | null
+  hot_item_ratio: number | null
+  growth_per_day: number | null
+  growing_item_ratio: number | null
+  comparable_item_count: number
+  new_listing_72h: number
+  vanish_rate: number | null
+  hot_score: number | null
+  hot_unprofitable: boolean
+  profit_warning: string | null
+  verdict: ArbitrageVerdict | string
+  verdict_reason: string
+  latest_snapshot_at: string | null
+  raw_item_count: number
+  valid_item_count: number
+  p25: number | null
+  p40: number | null
+  p50: number | null
+  dispersion_ratio: number | null
+  recommended_min_price: number | null
+  recommended_max_price: number | null
+  estimated_net_profit: number | null
+  sampling_task_id: number | null
+  sampling_enabled: boolean
+  is_sampling_running: boolean
+  cooldown_remaining_minutes: number
+  snipe_task_id: number | null
+  snipe_enabled: boolean
+  snipe_max_price: string | null
+  snipe_cron: string | null
+  snipe_account_state_file: string | null
+}
+
+export interface HotLeaderboardQueryParams extends ArbitrageQueryParams {
+  category?: string
+  hot_want_threshold?: number
+}
+
+export interface HotLeaderboardResponse {
+  items: HotLeaderboardRow[]
+  categories: HotCatalogCategory[]
+  selected_category: string | null
+  eligible_count: number
+  accumulating_count: number
+  hot_unprofitable_count: number
+  snipe_task_count: number
+  default_snipe_account: string
+  settings: HotPlannerSettings
+  any_task_running: boolean
+  running_task_names: string[]
+  cli_lock_active: boolean
+  config: {
+    window_days: number
+    min_samples: number
+    margin: number
+    fee: number
+    hot_want_threshold: number
+    cooldown_minutes: number
+  }
+}
+
+export interface HotPlanItem {
+  id: number
+  plan_date: string
+  keyword: string
+  category: string | null
+  planned_at: string
+  status: 'planned' | 'done' | 'skipped' | 'paused' | string
+  retry_count: number
+  note: string | null
+  updated_at: string
+}
+
+export interface HotDailyPlanResponse {
+  plan_date: string
+  generated: boolean
+  is_rest_day: boolean
+  paused: boolean
+  pause_reason: string | null
+  summary: {
+    total: number
+    planned: number
+    done: number
+    skipped: number
+    paused: number
+  }
+  items: HotPlanItem[]
+}
+
+export interface ImportHotCatalogPayload {
+  categories?: string[]
+  account?: string
+  max_pages?: number
+  update?: boolean
+}
+
+export interface ImportHotCatalogResponse {
+  message: string
+  account_state_file: string
+  categories: HotCatalogCategory[]
+  created: Array<Record<string, unknown>>
+  updated: Array<Record<string, unknown>>
+  skipped: string[]
+  total_selected: number
+}
+
+export interface HotSettingsResponse {
+  message?: string
+  settings: HotPlannerSettings
+  categories?: HotCatalogCategory[]
+}
+
+export async function getHotLeaderboard(
+  params: HotLeaderboardQueryParams = {},
+): Promise<HotLeaderboardResponse> {
+  return await http('/api/arbitrage/hot/leaderboard', {
+    params: {
+      category: params.category || undefined,
+      window_days: params.window_days,
+      min_samples: params.min_samples,
+      margin: params.margin,
+      fee: params.fee,
+      hot_want_threshold: params.hot_want_threshold,
+      cooldown_minutes: params.cooldown_minutes,
+    },
+  })
+}
+
+export async function importHotCatalog(
+  payload: ImportHotCatalogPayload = {},
+): Promise<ImportHotCatalogResponse> {
+  return await http('/api/arbitrage/hot/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getHotSettings(): Promise<HotSettingsResponse> {
+  return await http('/api/arbitrage/hot/settings')
+}
+
+export async function updateHotSettings(
+  payload: Omit<HotPlannerSettings, 'high_budget_warning'>,
+): Promise<HotSettingsResponse> {
+  return await http('/api/arbitrage/hot/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getHotDailyPlan(
+  planDate?: string,
+): Promise<HotDailyPlanResponse> {
+  return await http('/api/arbitrage/hot/plan', {
+    params: planDate ? { plan_date: planDate } : {},
+  })
+}
+

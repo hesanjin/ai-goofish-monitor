@@ -2,12 +2,16 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   AlertTriangle,
+  CalendarClock,
   Clock,
+  Download,
   ExternalLink,
   Eye,
+  Flame,
   Play,
   Plus,
   RefreshCw,
+  Settings,
   ShieldAlert,
   Target,
   Trash2,
@@ -18,12 +22,22 @@ import {
   deleteArbitrageKeyword,
   getArbitrageDetail,
   getArbitrageLeaderboard,
+  getHotDailyPlan,
+  getHotLeaderboard,
+  getHotSettings,
+  importHotCatalog,
   promoteArbitrageKeyword,
   seedArbitrageKeywords,
   triggerArbitrageSampleOnce,
+  updateHotSettings,
   type ArbitrageDetail,
   type ArbitrageLeaderboardResponse,
   type ArbitrageLeaderboardRow,
+  type HotCatalogCategory,
+  type HotDailyPlanResponse,
+  type HotLeaderboardResponse,
+  type HotLeaderboardRow,
+  type HotPlannerSettings,
 } from '@/api/arbitrage'
 import { listAccounts, type AccountItem } from '@/api/accounts'
 import { useWebSocket } from '@/composables/useWebSocket'
@@ -62,12 +76,40 @@ import { toast } from '@/components/ui/toast'
 
 const AUTO_ACCOUNT_VALUE = '__auto__'
 
+type PromoteCandidate = Pick<
+  ArbitrageLeaderboardRow,
+  | 'keyword'
+  | 'verdict'
+  | 'verdict_reason'
+  | 'p40'
+  | 'recommended_min_price'
+  | 'recommended_max_price'
+  | 'estimated_net_profit'
+  | 'snipe_task_id'
+  | 'snipe_cron'
+  | 'snipe_account_state_file'
+> & {
+  sampling_account_state_file?: string | null
+  hot_unprofitable?: boolean
+  profit_warning?: string | null
+}
+
 const { on } = useWebSocket()
+
+// 顶部主 Tab：比价排行榜（现有）/ 数码热销榜（新增）
+const activeTab = ref<'pricing' | 'hot'>('pricing')
 
 const isLoading = ref(false)
 const error = ref<string | null>(null)
 const leaderboard = ref<ArbitrageLeaderboardResponse | null>(null)
 const accounts = ref<AccountItem[]>([])
+
+// 数码热销榜 & 今日随机采样计划状态
+const isHotLoading = ref(false)
+const hotError = ref<string | null>(null)
+const hotLeaderboard = ref<HotLeaderboardResponse | null>(null)
+const hotPlan = ref<HotDailyPlanResponse | null>(null)
+const hotSelectedCategory = ref<string>('all')
 
 // 可动态调整的比价核算参数（shadcn Input 不支持 v-model.number 修饰符，统一按 string | number 绑定并显式解析）
 const marginPercent = ref<number | string>(18)
@@ -77,12 +119,15 @@ const windowDays = ref<number | string>(3)
 // 防并发请求乱序覆盖的递增序号
 let leaderboardRequestSeq = 0
 let detailRequestSeq = 0
+let hotRequestSeq = 0
 
 // 行级防重入状态
 const samplingKeyword = ref<string | null>(null)
 const isSeeding = ref(false)
 const isPromoting = ref(false)
 const isDeleting = ref(false)
+const isImportingHot = ref(false)
+const isSavingHotSettings = ref(false)
 
 // 添加选品词弹窗
 const isSeedDialogOpen = ref(false)
@@ -100,7 +145,7 @@ const detailTab = ref<'valid' | 'rejected'>('valid')
 
 // 转蹲货弹窗
 const isPromoteDialogOpen = ref(false)
-const promoteTarget = ref<ArbitrageLeaderboardRow | null>(null)
+const promoteTarget = ref<PromoteCandidate | null>(null)
 const promoteIntervalMinutes = ref<number | string>(20)
 const promoteAccount = ref<string>(AUTO_ACCOUNT_VALUE)
 const promoteForceConfirmed = ref(false)
@@ -109,14 +154,58 @@ const promoteForceConfirmed = ref(false)
 const isDeleteDialogOpen = ref(false)
 const deleteTarget = ref<ArbitrageLeaderboardRow | null>(null)
 
+// 一键导入电子数码词库弹窗
+const isHotImportDialogOpen = ref(false)
+const hotImportCategories = ref<string[]>([])
+const hotImportAccount = ref<string>('account_1')
+const hotImportMaxPages = ref<number | string>(2)
+const hotImportUpdateExisting = ref(false)
+
+// 热销每日随机计划设置弹窗
+const isHotSettingsDialogOpen = ref(false)
+const hotSettingsForm = ref<{
+  daily_budget: number | string
+  window_start: string
+  window_end: string
+  min_gap_minutes: number | string
+  rest_days_per_week: number | string
+  max_pages: number | string
+  hot_want_threshold: number | string
+  sampling_account: string
+}>({
+  daily_budget: 20,
+  window_start: '05:00',
+  window_end: '01:00',
+  min_gap_minutes: 12,
+  rest_days_per_week: 1,
+  max_pages: 2,
+  hot_want_threshold: 10,
+  sampling_account: 'account_1',
+})
+
 const items = computed(() => leaderboard.value?.items ?? [])
 const urgentDrops = computed(() => leaderboard.value?.urgent_drops ?? [])
-const anyTaskRunning = computed(() => leaderboard.value?.any_task_running ?? false)
-const runningTaskNames = computed(() => leaderboard.value?.running_task_names ?? [])
-const cliLockActive = computed(() => leaderboard.value?.cli_lock_active ?? false)
+const anyTaskRunning = computed(
+  () => leaderboard.value?.any_task_running ?? hotLeaderboard.value?.any_task_running ?? false,
+)
+const runningTaskNames = computed(
+  () => leaderboard.value?.running_task_names ?? hotLeaderboard.value?.running_task_names ?? [],
+)
+const cliLockActive = computed(
+  () => leaderboard.value?.cli_lock_active ?? hotLeaderboard.value?.cli_lock_active ?? false,
+)
 
 const goCount = computed(() => items.value.filter((item) => item.verdict === 'GO').length)
-const snipingCount = computed(() => items.value.filter((item) => item.snipe_task_id !== null).length)
+const snipingCount = computed(() => {
+  if (hotLeaderboard.value) return hotLeaderboard.value.snipe_task_count
+  return items.value.filter((item) => item.snipe_task_id !== null).length
+})
+const hotItems = computed<HotLeaderboardRow[]>(() => hotLeaderboard.value?.items ?? [])
+const hotCategories = computed<HotCatalogCategory[]>(() => hotLeaderboard.value?.categories ?? [])
+const hotSettingsBudgetWarning = computed(() => {
+  const num = parseOptionalNumber(hotSettingsForm.value.daily_budget)
+  return num !== null && num > 30
+})
 
 function parseOptionalNumber(raw: number | string): number | null {
   if (typeof raw === 'number') {
@@ -329,7 +418,7 @@ async function handleSampleOnce(row: ArbitrageLeaderboardRow) {
   }
 }
 
-async function openDetailDialog(row: ArbitrageLeaderboardRow) {
+async function openDetailDialog(row: Pick<ArbitrageLeaderboardRow, 'keyword'>) {
   const seq = ++detailRequestSeq
   detailKeyword.value = row.keyword
   detailData.value = null
@@ -355,7 +444,7 @@ async function openDetailDialog(row: ArbitrageLeaderboardRow) {
   }
 }
 
-function canOpenPromote(row: ArbitrageLeaderboardRow): boolean {
+function canOpenPromote(row: Pick<PromoteCandidate, 'recommended_max_price' | 'recommended_min_price'>): boolean {
   return row.recommended_max_price !== null && row.recommended_min_price !== null
 }
 
@@ -366,7 +455,14 @@ function hasPriceDrift(row: ArbitrageLeaderboardRow): boolean {
   return currentMax !== row.recommended_max_price
 }
 
-async function openPromoteDialog(row: ArbitrageLeaderboardRow) {
+function resolveAccountPathByName(accountName: string): string | null {
+  const found = accounts.value.find(
+    (acc) => acc.name === accountName || acc.path.endsWith(`/${accountName}.json`) || acc.path === accountName,
+  )
+  return found ? found.path : null
+}
+
+async function openPromoteDialog(row: PromoteCandidate, options?: { defaultInterval?: number }) {
   if (!canOpenPromote(row)) {
     toast({
       title: '暂无可用价格分位',
@@ -379,16 +475,31 @@ async function openPromoteDialog(row: ArbitrageLeaderboardRow) {
     await fetchAccounts()
   }
   promoteTarget.value = row
-  promoteIntervalMinutes.value = inferSnipeIntervalMinutes(row.snipe_cron)
-  promoteAccount.value = getDefaultAccountSelection(
-    row.snipe_account_state_file ?? row.sampling_account_state_file,
-  )
+  if (row.snipe_task_id !== null && row.snipe_cron) {
+    promoteIntervalMinutes.value = inferSnipeIntervalMinutes(row.snipe_cron)
+  } else {
+    promoteIntervalMinutes.value = options?.defaultInterval ?? 30
+  }
+
+  // 新建蹲货优先默认绑定大号（account_2），与小号热销采样（account_1）隔离
+  const defaultSnipeName = hotLeaderboard.value?.default_snipe_account || 'account_2'
+  const preferredSnipePath =
+    row.snipe_account_state_file ??
+    resolveAccountPathByName(defaultSnipeName) ??
+    row.sampling_account_state_file
+  promoteAccount.value = getDefaultAccountSelection(preferredSnipePath)
   promoteForceConfirmed.value = false
   isPromoteDialogOpen.value = true
 }
 
 const promoteNeedsForceConfirm = computed(() => {
   return Boolean(promoteTarget.value && promoteTarget.value.verdict !== 'GO')
+})
+
+const promoteShowsSnipeLimitWarning = computed(() => {
+  if (!promoteTarget.value) return false
+  if (promoteTarget.value.snipe_task_id !== null) return false
+  return snipingCount.value >= 5
 })
 
 const canConfirmPromote = computed(() => {
@@ -425,7 +536,7 @@ async function handlePromoteSubmit() {
       description: res.message,
     })
     isPromoteDialogOpen.value = false
-    await fetchLeaderboard()
+    await Promise.all([fetchLeaderboard(), fetchHotData({ silent: true })])
   } catch (e) {
     toast({
       title: '转蹲货失败',
@@ -451,7 +562,7 @@ async function handleConfirmDelete() {
     toast({ title: res.message })
     isDeleteDialogOpen.value = false
     deleteTarget.value = null
-    await fetchLeaderboard()
+    await Promise.all([fetchLeaderboard(), fetchHotData({ silent: true })])
   } catch (e) {
     toast({
       title: '移除选品词失败',
@@ -460,6 +571,193 @@ async function handleConfirmDelete() {
     })
   } finally {
     isDeleting.value = false
+  }
+}
+
+// ============================================================================
+// 数码热销榜 / 每日随机计划 / 词库导入与设置
+// ============================================================================
+
+async function fetchHotData(options?: { silent?: boolean }) {
+  const seq = ++hotRequestSeq
+  if (!options?.silent) {
+    isHotLoading.value = true
+  }
+  hotError.value = null
+  try {
+    const [board, plan] = await Promise.all([
+      getHotLeaderboard({
+        ...buildQueryParams(),
+        category: hotSelectedCategory.value === 'all' ? undefined : hotSelectedCategory.value,
+      }),
+      getHotDailyPlan(),
+    ])
+    if (seq !== hotRequestSeq) return
+    hotLeaderboard.value = board
+    hotPlan.value = plan
+  } catch (e) {
+    if (seq !== hotRequestSeq) return
+    hotError.value = (e as Error).message || '加载数码热销榜失败'
+  } finally {
+    if (seq === hotRequestSeq) {
+      isHotLoading.value = false
+    }
+  }
+}
+
+async function selectHotCategory(category: string) {
+  hotSelectedCategory.value = category
+  await fetchHotData()
+}
+
+async function openHotImportDialog() {
+  if (accounts.value.length === 0) {
+    await fetchAccounts()
+  }
+  if (hotCategories.value.length === 0) {
+    await fetchHotData({ silent: true })
+  }
+  hotImportCategories.value = hotCategories.value.map((c) => c.category)
+  hotImportAccount.value = hotLeaderboard.value?.settings.sampling_account || 'account_1'
+  hotImportMaxPages.value = hotLeaderboard.value?.settings.max_pages ?? 2
+  hotImportUpdateExisting.value = false
+  isHotImportDialogOpen.value = true
+}
+
+function toggleHotImportCategory(category: string, checked: boolean) {
+  if (checked) {
+    if (!hotImportCategories.value.includes(category)) {
+      hotImportCategories.value = [...hotImportCategories.value, category]
+    }
+  } else {
+    hotImportCategories.value = hotImportCategories.value.filter((c) => c !== category)
+  }
+}
+
+const hotImportSelectedKeywordCount = computed(() => {
+  return hotCategories.value
+    .filter((c) => hotImportCategories.value.includes(c.category))
+    .reduce((sum, c) => sum + c.count, 0)
+})
+
+async function handleHotImportSubmit() {
+  if (hotImportCategories.value.length === 0) {
+    toast({
+      title: '请至少选择一个数码子品类',
+      variant: 'destructive',
+    })
+    return
+  }
+  const parsedPages = parseOptionalNumber(hotImportMaxPages.value)
+  const pages = parsedPages === null ? NaN : Math.round(parsedPages)
+  if (!Number.isFinite(pages) || pages < 1 || pages > 5) {
+    toast({
+      title: '采样页数须在 1~5 之间',
+      variant: 'destructive',
+    })
+    return
+  }
+
+  isImportingHot.value = true
+  try {
+    const res = await importHotCatalog({
+      categories: hotImportCategories.value,
+      account: hotImportAccount.value,
+      max_pages: pages,
+      update: hotImportUpdateExisting.value,
+    })
+    toast({
+      title: '数码词库导入完成',
+      description: res.message,
+    })
+    isHotImportDialogOpen.value = false
+    await Promise.all([fetchLeaderboard({ silent: true }), fetchHotData()])
+  } catch (e) {
+    toast({
+      title: '导入数码词库失败',
+      description: (e as Error).message,
+      variant: 'destructive',
+    })
+  } finally {
+    isImportingHot.value = false
+  }
+}
+
+function applyHotSettingsToForm(settings: HotPlannerSettings) {
+  hotSettingsForm.value = {
+    daily_budget: settings.daily_budget,
+    window_start: settings.window_start,
+    window_end: settings.window_end,
+    min_gap_minutes: settings.min_gap_minutes,
+    rest_days_per_week: settings.rest_days_per_week,
+    max_pages: settings.max_pages,
+    hot_want_threshold: settings.hot_want_threshold,
+    sampling_account: settings.sampling_account,
+  }
+}
+
+async function openHotSettingsDialog() {
+  if (accounts.value.length === 0) {
+    await fetchAccounts()
+  }
+  try {
+    const res = await getHotSettings()
+    applyHotSettingsToForm(res.settings)
+  } catch {
+    if (hotLeaderboard.value?.settings) {
+      applyHotSettingsToForm(hotLeaderboard.value.settings)
+    }
+  }
+  isHotSettingsDialogOpen.value = true
+}
+
+async function handleHotSettingsSubmit() {
+  const f = hotSettingsForm.value
+  const dailyBudget = parseOptionalNumber(f.daily_budget)
+  const minGap = parseOptionalNumber(f.min_gap_minutes)
+  const restDays = parseOptionalNumber(f.rest_days_per_week)
+  const maxPages = parseOptionalNumber(f.max_pages)
+  const wantThreshold = parseOptionalNumber(f.hot_want_threshold)
+
+  if (
+    dailyBudget === null ||
+    minGap === null ||
+    restDays === null ||
+    maxPages === null ||
+    wantThreshold === null
+  ) {
+    toast({
+      title: '请填写完整的数字配置项',
+      variant: 'destructive',
+    })
+    return
+  }
+
+  isSavingHotSettings.value = true
+  try {
+    const res = await updateHotSettings({
+      daily_budget: Math.round(dailyBudget),
+      window_start: f.window_start.trim(),
+      window_end: f.window_end.trim(),
+      min_gap_minutes: Math.round(minGap),
+      rest_days_per_week: Math.round(restDays),
+      max_pages: Math.round(maxPages),
+      hot_want_threshold: Math.round(wantThreshold),
+      sampling_account: f.sampling_account.trim(),
+    })
+    toast({
+      title: res.message || '热销采样设置已保存',
+    })
+    isHotSettingsDialogOpen.value = false
+    await fetchHotData()
+  } catch (e) {
+    toast({
+      title: '保存热销设置失败',
+      description: (e as Error).message,
+      variant: 'destructive',
+    })
+  } finally {
+    isSavingHotSettings.value = false
   }
 }
 
@@ -476,6 +774,50 @@ function formatPercent(val: number | null | undefined): string {
 function formatSnapshotTime(val: string | null | undefined): string {
   if (!val) return '未采样'
   return val.replace('T', ' ').slice(0, 16)
+}
+
+function formatPlanTime(val: string | null | undefined): string {
+  if (!val) return '—'
+  const idx = val.indexOf('T')
+  if (idx >= 0) return val.slice(idx + 1, idx + 6)
+  return val.slice(11, 16) || val
+}
+
+function planStatusLabel(status: string): string {
+  switch (status) {
+    case 'planned':
+      return '待执行'
+    case 'done':
+      return '已完成'
+    case 'skipped':
+      return '已跳过'
+    case 'paused':
+      return '已暂停'
+    default:
+      return status
+  }
+}
+
+function planStatusBadgeClass(status: string): string {
+  switch (status) {
+    case 'done':
+      return 'border-emerald-200 bg-emerald-50 text-emerald-700'
+    case 'planned':
+      return 'border-blue-200 bg-blue-50 text-blue-700'
+    case 'skipped':
+      return 'border-slate-200 bg-slate-100 text-slate-600'
+    case 'paused':
+      return 'border-rose-200 bg-rose-50 text-rose-700'
+    default:
+      return 'border-slate-200 bg-slate-50 text-slate-600'
+  }
+}
+
+function hotScoreBadgeClass(score: number | null): string {
+  if (score === null) return 'border-slate-200 bg-slate-50 text-slate-500'
+  if (score >= 70) return 'border-rose-200 bg-rose-50 text-rose-700'
+  if (score >= 45) return 'border-amber-200 bg-amber-50 text-amber-700'
+  return 'border-slate-200 bg-slate-50 text-slate-600'
 }
 
 function verdictBadgeClass(verdict: string): string {
@@ -508,27 +850,31 @@ function verdictLabel(verdict: string): string {
   }
 }
 
+async function refreshAll(options?: { silent?: boolean }) {
+  await Promise.all([fetchLeaderboard(options), fetchHotData(options)])
+}
+
 // 实时响应后端任务状态变化与 WebSocket 重连
 on('task_status_changed', () => {
-  fetchLeaderboard({ silent: true })
+  refreshAll({ silent: true })
 })
 
 on('tasks_updated', () => {
-  fetchLeaderboard({ silent: true })
+  refreshAll({ silent: true })
 })
 
 on('connected', () => {
-  fetchLeaderboard({ silent: true })
+  refreshAll({ silent: true })
 })
 
 let cooldownTicker: number | null = null
 
 onMounted(async () => {
-  await Promise.all([fetchAccounts(), fetchLeaderboard()])
+  await Promise.all([fetchAccounts(), fetchLeaderboard(), fetchHotData()])
   cooldownTicker = window.setInterval(() => {
     const hasCooldown = items.value.some((item) => item.cooldown_remaining_minutes > 0)
     if (hasCooldown || anyTaskRunning.value) {
-      fetchLeaderboard({ silent: true })
+      refreshAll({ silent: true })
     }
   }, 60_000)
 })
@@ -554,9 +900,24 @@ onUnmounted(() => {
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button variant="outline" :disabled="isLoading" @click="fetchLeaderboard()">
-          <RefreshCw class="mr-2 h-4 w-4" :class="{ 'animate-spin': isLoading }" />
-          刷新比价
+        <Button
+          variant="outline"
+          :disabled="isLoading || isHotLoading"
+          @click="refreshAll()"
+        >
+          <RefreshCw
+            class="mr-2 h-4 w-4"
+            :class="{ 'animate-spin': isLoading || isHotLoading }"
+          />
+          刷新行情
+        </Button>
+        <Button variant="outline" @click="openHotSettingsDialog">
+          <Settings class="mr-2 h-4 w-4" />
+          热销设置
+        </Button>
+        <Button variant="secondary" @click="openHotImportDialog">
+          <Download class="mr-2 h-4 w-4" />
+          导入数码词库
         </Button>
         <Button @click="openSeedDialog">
           <Plus class="mr-2 h-4 w-4" />
@@ -581,6 +942,35 @@ onUnmounted(() => {
         </p>
       </div>
     </div>
+
+    <!-- 蹲货任务数量风控软提示（>5 个） -->
+    <div
+      v-if="snipingCount > 5"
+      class="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-sm text-amber-900"
+      role="status"
+    >
+      <AlertTriangle class="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+      <div>
+        <p class="font-semibold">蹲货任务较多（当前 {{ snipingCount }} 个）</p>
+        <p class="mt-0.5 text-xs text-amber-800">
+          蹲货轮询是账号请求量大头，建议大号稳定在 3~5 个以内、间隔 ≥30 分钟以降低风控风险。
+        </p>
+      </div>
+    </div>
+
+    <Tabs v-model="activeTab" class="space-y-6">
+      <TabsList class="grid w-full max-w-[420px] grid-cols-2">
+        <TabsTrigger value="pricing" class="flex items-center gap-1.5">
+          <TrendingUp class="h-4 w-4" />
+          <span>比价排行榜</span>
+        </TabsTrigger>
+        <TabsTrigger value="hot" class="flex items-center gap-1.5">
+          <Flame class="h-4 w-4 text-rose-500" />
+          <span>数码热销榜</span>
+        </TabsTrigger>
+      </TabsList>
+
+      <TabsContent value="pricing" class="space-y-6">
 
     <!-- 错误提示 -->
     <div
@@ -909,6 +1299,342 @@ onUnmounted(() => {
         </div>
       </CardContent>
     </Card>
+      </TabsContent>
+
+      <!-- Tab 2：电子数码热销 / 增长榜 + 今日随机采样计划 -->
+      <TabsContent value="hot" class="space-y-6">
+        <div
+          v-if="hotError"
+          class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+          role="alert"
+        >
+          {{ hotError }}
+        </div>
+
+        <!-- 熔断暂停提醒 -->
+        <div
+          v-if="hotPlan?.paused"
+          class="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          role="alert"
+        >
+          <ShieldAlert class="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+          <div>
+            <p class="font-semibold">今日热销采样计划已自动暂停</p>
+            <p class="mt-0.5 text-xs text-rose-700">
+              {{ hotPlan.pause_reason || '触发连续失败保护（如验证码或登录失效），更新账号登录态后次日自动恢复。' }}
+            </p>
+          </div>
+        </div>
+
+        <!-- 热销概览卡片 -->
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>🔥 已出榜热销词</CardDescription>
+              <CardTitle class="text-2xl text-rose-600">
+                {{ hotLeaderboard?.eligible_count ?? 0 }}
+              </CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              满足 ≥2 轮且跨度 ≥12 小时，已参与综合排序
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>⏳ 积累中候选词</CardDescription>
+              <CardTitle class="text-2xl text-amber-600">
+                {{ hotLeaderboard?.accumulating_count ?? 0 }}
+              </CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              新词刚导入需积累跨时段采样，暂不参与排名
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>📅 今日随机计划</CardDescription>
+              <CardTitle class="text-2xl text-blue-600">
+                <span v-if="hotPlan?.is_rest_day">休息日</span>
+                <span v-else>{{ hotPlan?.summary.done ?? 0 }} / {{ hotPlan?.summary.total ?? 0 }}</span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              <span v-if="hotPlan?.is_rest_day">本周随机护号休息日，全天不采样</span>
+              <span v-else>
+                窗口 {{ hotLeaderboard?.settings.window_start ?? '05:00' }}~{{ hotLeaderboard?.settings.window_end ?? '01:00' }}
+                · 账号 {{ hotLeaderboard?.settings.sampling_account ?? 'account_1' }}
+              </span>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>🎯 大号蹲货任务</CardDescription>
+              <CardTitle
+                class="text-2xl"
+                :class="snipingCount > 5 ? 'text-amber-600' : 'text-emerald-600'"
+              >
+                {{ snipingCount }}
+              </CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              建议起步 ≤3 个、稳定后 ≤5 个（默认绑定 account_2）
+            </CardContent>
+          </Card>
+        </div>
+
+        <!-- 子品类筛选与快捷操作 -->
+        <Card>
+          <CardContent class="pt-5">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div class="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  :variant="hotSelectedCategory === 'all' ? 'default' : 'outline'"
+                  @click="selectHotCategory('all')"
+                >
+                  全部数码
+                </Button>
+                <Button
+                  v-for="cat in hotCategories"
+                  :key="cat.category"
+                  size="sm"
+                  :variant="hotSelectedCategory === cat.category ? 'default' : 'outline'"
+                  @click="selectHotCategory(cat.category)"
+                >
+                  {{ cat.category }} ({{ cat.count }})
+                </Button>
+              </div>
+              <div class="flex items-center gap-2 text-xs text-slate-500">
+                <span>高热度阈值：想要 ≥ {{ hotLeaderboard?.config.hot_want_threshold ?? 10 }}</span>
+                <Button size="sm" variant="outline" @click="openHotSettingsDialog">
+                  <Settings class="mr-1.5 h-3.5 w-3.5" />
+                  调整设置
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <!-- 数码热销榜主表 -->
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-lg">
+              <Flame class="h-5 w-5 text-rose-500" />
+              <span>电子数码热销 / 增长排行榜</span>
+            </CardTitle>
+            <CardDescription>
+              基于「想要」中位数、日均增长、72h 首次上新与掉榜率加权排序，并联动 P40 锚点与预估净利；标注「热但不赚钱」的词不推荐转蹲货
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="p-0">
+            <div v-if="isHotLoading && hotItems.length === 0" class="py-12 text-center text-sm text-slate-500">
+              正在核算电子数码热销与增长指标...
+            </div>
+            <div v-else-if="hotItems.length === 0" class="px-6 py-12 text-center">
+              <p class="text-sm font-medium text-slate-700">当前尚无数码候选词</p>
+              <p class="mt-1 text-xs text-slate-500">
+                点击「导入数码词库」一键导入 4 大数码子品类共 20 个高周转型号词（固定绑定 account_1，由每日随机计划器错峰采样）。
+              </p>
+              <Button class="mt-4" size="sm" @click="openHotImportDialog">
+                <Download class="mr-1.5 h-4 w-4" />
+                一键导入数码词库
+              </Button>
+            </div>
+            <div v-else class="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead class="w-[105px]">热度分</TableHead>
+                    <TableHead class="min-w-[190px]">选品词 / 品类</TableHead>
+                    <TableHead class="text-right">想要中位 / 高热比</TableHead>
+                    <TableHead class="text-right">日均增长 / 增长比</TableHead>
+                    <TableHead class="text-right">72h新上 / 消失率</TableHead>
+                    <TableHead>P40 / 净利 / 评级</TableHead>
+                    <TableHead class="text-right min-w-[200px]">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  <TableRow v-for="row in hotItems" :key="row.keyword">
+                    <TableCell>
+                      <Badge
+                        v-if="!row.accumulating"
+                        variant="outline"
+                        class="font-mono text-xs font-semibold"
+                        :class="hotScoreBadgeClass(row.hot_score)"
+                      >
+                        {{ row.hot_score !== null ? row.hot_score.toFixed(1) : '—' }}
+                      </Badge>
+                      <Badge
+                        v-else
+                        variant="outline"
+                        class="border-slate-200 bg-slate-50 text-xs text-slate-500"
+                        :title="row.accumulating_reason || '积累中'"
+                      >
+                        积累中
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-semibold text-slate-900">{{ row.keyword }}</span>
+                        <Badge v-if="row.category" variant="secondary" class="px-1.5 py-0 text-[10px]">
+                          {{ row.category }}
+                        </Badge>
+                        <Badge
+                          v-if="row.hot_unprofitable"
+                          variant="outline"
+                          class="border-rose-200 bg-rose-50 px-1.5 py-0 text-[10px] text-rose-700"
+                          :title="row.profit_warning || '热但不赚钱'"
+                        >
+                          热但不赚钱
+                        </Badge>
+                      </div>
+                      <div class="mt-0.5 text-xs text-slate-500">
+                        <span v-if="row.accumulating">{{ row.accumulating_reason }}</span>
+                        <span v-else>{{ row.run_count }} 轮 · 跨度 {{ row.run_span_hours }}h</span>
+                      </div>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-xs">
+                      <template v-if="row.want_data_missing">
+                        <span class="text-slate-400">暂无想要数据</span>
+                      </template>
+                      <template v-else>
+                        <div class="font-semibold text-slate-900">
+                          {{ row.heat_median !== null ? `${row.heat_median} 人` : '—' }}
+                        </div>
+                        <div class="text-slate-400">高热 {{ formatPercent(row.hot_item_ratio) }}</div>
+                      </template>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-xs">
+                      <div
+                        class="font-semibold"
+                        :class="
+                          row.growth_per_day !== null && row.growth_per_day > 0
+                            ? 'text-emerald-700'
+                            : 'text-slate-600'
+                        "
+                      >
+                        {{ row.growth_per_day !== null ? `+${row.growth_per_day}/天` : '—' }}
+                      </div>
+                      <div class="text-slate-400">
+                        占比 {{ formatPercent(row.growing_item_ratio) }}
+                      </div>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-xs text-slate-600">
+                      <div>新上 {{ row.new_listing_72h }} 件</div>
+                      <div class="text-slate-400">消失 {{ formatPercent(row.vanish_rate) }}</div>
+                    </TableCell>
+                    <TableCell class="whitespace-nowrap">
+                      <div class="flex items-center gap-1.5">
+                        <Badge variant="outline" :class="verdictBadgeClass(row.verdict)" class="text-[11px]">
+                          {{ verdictLabel(row.verdict) }}
+                        </Badge>
+                        <span class="font-mono text-xs font-semibold text-slate-800">
+                          {{ formatPrice(row.p40) }}
+                        </span>
+                      </div>
+                      <div class="mt-0.5 text-xs text-slate-500">
+                        净利约 {{ formatPrice(row.estimated_net_profit) }}
+                      </div>
+                    </TableCell>
+                    <TableCell class="text-right">
+                      <div class="flex items-center justify-end gap-1.5">
+                        <Button size="sm" variant="ghost" @click="openDetailDialog(row)">
+                          <Eye class="mr-1 h-3.5 w-3.5" />
+                          明细
+                        </Button>
+                        <Button
+                          size="sm"
+                          :variant="row.verdict === 'GO' && !row.hot_unprofitable ? 'default' : 'secondary'"
+                          :disabled="!canOpenPromote(row)"
+                          @click="openPromoteDialog(row, { defaultInterval: 30 })"
+                        >
+                          <Target class="mr-1 h-3.5 w-3.5" />
+                          <span v-if="row.snipe_task_id !== null">更新蹲货</span>
+                          <span v-else>转蹲货</span>
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
+
+        <!-- 今日随机采样计划时间轴 -->
+        <Card>
+          <CardHeader>
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <CardTitle class="flex items-center gap-2 text-lg">
+                  <CalendarClock class="h-5 w-5 text-blue-600" />
+                  <span>今日随机采样计划（{{ hotPlan?.plan_date || '—' }}）</span>
+                </CardTitle>
+                <CardDescription>
+                  每日 04:30 在设定窗口内随机错峰生成（间隔 ≥{{ hotLeaderboard?.settings.min_gap_minutes ?? 12 }} 分钟），重启不补跑已过期时间点
+                </CardDescription>
+              </div>
+              <div v-if="hotPlan && !hotPlan.is_rest_day" class="flex flex-wrap gap-1.5 text-xs">
+                <Badge variant="outline" class="border-blue-200 bg-blue-50 text-blue-700">
+                  待执行 {{ hotPlan.summary.planned }}
+                </Badge>
+                <Badge variant="outline" class="border-emerald-200 bg-emerald-50 text-emerald-700">
+                  已完成 {{ hotPlan.summary.done }}
+                </Badge>
+                <Badge variant="outline" class="border-slate-200 bg-slate-100 text-slate-600">
+                  已跳过 {{ hotPlan.summary.skipped }}
+                </Badge>
+                <Badge
+                  v-if="hotPlan.summary.paused > 0"
+                  variant="outline"
+                  class="border-rose-200 bg-rose-50 text-rose-700"
+                >
+                  已暂停 {{ hotPlan.summary.paused }}
+                </Badge>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div
+              v-if="hotPlan?.is_rest_day"
+              class="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-6 text-center text-sm text-emerald-800"
+            >
+              今天是本周随机护号休息日，系统不会安排任何热销采样请求。
+            </div>
+            <div
+              v-else-if="!hotPlan || hotPlan.items.length === 0"
+              class="py-6 text-center text-sm text-slate-500"
+            >
+              今日尚未生成随机采样计划（请先导入数码词库，或等待次日 04:30 自动生成）。
+            </div>
+            <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div
+                v-for="slot in hotPlan.items"
+                :key="`${slot.plan_date}-${slot.keyword}`"
+                class="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              >
+                <div class="min-w-0 pr-2">
+                  <div class="flex items-center gap-1.5">
+                    <span class="font-mono font-semibold text-slate-900">
+                      {{ formatPlanTime(slot.planned_at) }}
+                    </span>
+                    <span class="truncate font-medium text-slate-700" :title="slot.keyword">
+                      {{ slot.keyword }}
+                    </span>
+                  </div>
+                  <div v-if="slot.note" class="mt-0.5 truncate text-[11px] text-slate-400" :title="slot.note">
+                    {{ slot.note }}
+                  </div>
+                </div>
+                <Badge variant="outline" class="shrink-0 text-[10px]" :class="planStatusBadgeClass(slot.status)">
+                  {{ planStatusLabel(slot.status) }}
+                </Badge>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </TabsContent>
+    </Tabs>
 
     <!-- 弹窗 1：批量添加选品词 -->
     <Dialog v-model:open="isSeedDialogOpen">
@@ -1163,13 +1889,29 @@ onUnmounted(() => {
           </div>
 
           <div
+            v-if="promoteShowsSnipeLimitWarning"
+            class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+          >
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div>
+              <p class="font-semibold">风控提示：当前已有 {{ snipingCount }} 个蹲货任务</p>
+              <p class="mt-0.5 text-amber-800">
+                蹲货轮询频率高于热销采样，建议大号稳定在 3~5 个任务以内（可继续创建，仅作提醒）。
+              </p>
+            </div>
+          </div>
+
+          <div
             v-if="promoteNeedsForceConfirm"
             class="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
           >
             <div class="flex items-start gap-2">
               <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
               <div>
-                <p class="font-semibold">风险提示：该词当前评级为 {{ promoteTarget.verdict }}（非 GO）</p>
+                <p class="font-semibold">
+                  风险提示：该词当前评级为 {{ promoteTarget.verdict }}（非 GO）
+                  <span v-if="promoteTarget.hot_unprofitable"> · 热但不赚钱</span>
+                </p>
                 <p class="mt-0.5 text-amber-800">{{ promoteTarget.verdict_reason }}</p>
               </div>
             </div>
@@ -1195,10 +1937,10 @@ onUnmounted(() => {
                 min="15"
                 max="60"
               />
-              <p class="text-[11px] text-slate-500">仅在 08:00~23:59 错峰执行</p>
+              <p class="text-[11px] text-slate-500">建议 ≥30 分钟，仅 08:00~23:59 错峰执行</p>
             </div>
             <div class="space-y-1.5">
-              <Label>绑定闲鱼账号</Label>
+              <Label>绑定闲鱼账号（默认大号 account_2）</Label>
               <Select v-model="promoteAccount">
                 <SelectTrigger>
                   <SelectValue placeholder="选择账号" />
@@ -1245,6 +1987,193 @@ onUnmounted(() => {
           </Button>
           <Button variant="destructive" :disabled="isDeleting" @click="handleConfirmDelete">
             {{ isDeleting ? '移除中...' : '确认移除' }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <!-- 弹窗 5：一键导入电子数码词库 -->
+    <Dialog v-model:open="isHotImportDialogOpen">
+      <DialogContent class="sm:max-w-[520px]">
+        <DialogHeader>
+          <DialogTitle>一键导入电子数码词库</DialogTitle>
+          <DialogDescription>
+            导入后将创建无固定 Cron 的 [行情采样] 任务，统一由每日随机计划器在 05:00~01:00 错峰调度。
+          </DialogDescription>
+        </DialogHeader>
+        <div class="space-y-4 py-2">
+          <div class="space-y-2">
+            <Label>选择数码子品类（已选 {{ hotImportSelectedKeywordCount }} 个词）</Label>
+            <div class="space-y-2 rounded-xl border border-slate-200 p-3">
+              <div
+                v-for="cat in hotCategories"
+                :key="cat.category"
+                class="flex items-start space-x-2.5"
+              >
+                <Checkbox
+                  :id="`hot-cat-${cat.category}`"
+                  :model-value="hotImportCategories.includes(cat.category)"
+                  @update:model-value="(val) => toggleHotImportCategory(cat.category, val === true)"
+                />
+                <div class="min-w-0">
+                  <Label :for="`hot-cat-${cat.category}`" class="cursor-pointer text-sm font-medium text-slate-800">
+                    {{ cat.category }}（{{ cat.count }} 词）
+                  </Label>
+                  <p class="text-[11px] text-slate-500">
+                    {{ cat.keywords.join('、') }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="hot-import-account">热销采样账号（默认 account_1）</Label>
+              <Select v-model="hotImportAccount">
+                <SelectTrigger id="hot-import-account">
+                  <SelectValue placeholder="选择账号" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-if="accounts.length === 0" value="account_1">account_1</SelectItem>
+                  <SelectItem v-for="acc in accounts" :key="acc.name" :value="acc.name">
+                    {{ acc.name }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-import-pages">单次采样页数 (1~5)</Label>
+              <Input
+                id="hot-import-pages"
+                v-model="hotImportMaxPages"
+                type="number"
+                min="1"
+                max="5"
+              />
+            </div>
+          </div>
+          <div class="flex items-center space-x-2">
+            <Checkbox
+              id="hot-import-update"
+              :model-value="hotImportUpdateExisting"
+              @update:model-value="(val) => (hotImportUpdateExisting = val === true)"
+            />
+            <Label for="hot-import-update" class="cursor-pointer text-xs text-slate-600">
+              覆盖更新已存在的同名采样任务（同步账号绑定并清除固定 Cron）
+            </Label>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" :disabled="isImportingHot" @click="isHotImportDialogOpen = false">
+            取消
+          </Button>
+          <Button :disabled="isImportingHot || hotImportCategories.length === 0" @click="handleHotImportSubmit">
+            {{ isImportingHot ? '导入中...' : `确认导入 (${hotImportSelectedKeywordCount} 词)` }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <!-- 弹窗 6：热销每日随机计划设置 -->
+    <Dialog v-model:open="isHotSettingsDialogOpen">
+      <DialogContent class="sm:max-w-[540px]">
+        <DialogHeader>
+          <DialogTitle>热销采样计划设置</DialogTitle>
+          <DialogDescription>
+            每日 04:30 按以下参数随机排程，支持跨午夜时间窗口与每周随机护号休息日。
+          </DialogDescription>
+        </DialogHeader>
+        <div class="space-y-4 py-2">
+          <div
+            v-if="hotSettingsBudgetWarning"
+            class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+          >
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              每日预算超过 30 次会明显增加小号请求频次，建议先按 20~30 次稳定观察一周后再逐步上调。
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="hot-set-budget">每日最大采样次数 (1~60)</Label>
+              <Input
+                id="hot-set-budget"
+                v-model="hotSettingsForm.daily_budget"
+                type="number"
+                min="1"
+                max="60"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-gap">最小间隔分钟 (5~120)</Label>
+              <Input
+                id="hot-set-gap"
+                v-model="hotSettingsForm.min_gap_minutes"
+                type="number"
+                min="5"
+                max="120"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-start">采样窗口开始 (HH:MM)</Label>
+              <Input id="hot-set-start" v-model="hotSettingsForm.window_start" placeholder="05:00" />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-end">采样窗口结束 (HH:MM，可跨午夜)</Label>
+              <Input id="hot-set-end" v-model="hotSettingsForm.window_end" placeholder="01:00" />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-rest">每周随机休息天数 (0~2)</Label>
+              <Input
+                id="hot-set-rest"
+                v-model="hotSettingsForm.rest_days_per_week"
+                type="number"
+                min="0"
+                max="2"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-pages">单次采样页数 (1~5)</Label>
+              <Input
+                id="hot-set-pages"
+                v-model="hotSettingsForm.max_pages"
+                type="number"
+                min="1"
+                max="5"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-threshold">高热度「想要」阈值 (≥1)</Label>
+              <Input
+                id="hot-set-threshold"
+                v-model="hotSettingsForm.hot_want_threshold"
+                type="number"
+                min="1"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="hot-set-account">热销采样绑定账号</Label>
+              <Select v-model="hotSettingsForm.sampling_account">
+                <SelectTrigger id="hot-set-account">
+                  <SelectValue placeholder="选择账号" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-if="accounts.length === 0" value="account_1">account_1</SelectItem>
+                  <SelectItem v-for="acc in accounts" :key="acc.name" :value="acc.name">
+                    {{ acc.name }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" :disabled="isSavingHotSettings" @click="isHotSettingsDialogOpen = false">
+            取消
+          </Button>
+          <Button :disabled="isSavingHotSettings" @click="handleHotSettingsSubmit">
+            {{ isSavingHotSettings ? '保存中...' : '保存设置' }}
           </Button>
         </DialogFooter>
       </DialogContent>
