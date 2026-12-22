@@ -225,13 +225,17 @@ def _insert_result_record(conn, record: dict, *, keyword: str, filename: str) ->
 def _insert_price_snapshot(conn, record: dict) -> None:
     keyword = str(record.get("keyword") or "")
     slug = str(record.get("keyword_slug") or normalize_keyword_slug(keyword))
+    raw_want = record.get("want_count")
+    want_count = None
+    if isinstance(raw_want, int) and not isinstance(raw_want, bool) and raw_want >= 0:
+        want_count = raw_want
     conn.execute(
         """
         INSERT OR IGNORE INTO price_snapshots (
             keyword_slug, keyword, task_name, snapshot_time, snapshot_day, run_id,
             item_id, title, price, price_display, tags_json, region, seller,
-            publish_time, link
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            publish_time, link, want_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             slug,
@@ -249,6 +253,7 @@ def _insert_price_snapshot(conn, record: dict) -> None:
             record.get("seller"),
             record.get("publish_time"),
             record.get("link"),
+            want_count,
         ),
     )
 

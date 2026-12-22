@@ -336,6 +336,7 @@ def load_sampling_snapshots(
             "seller": (row["seller"] or "").strip(),
             "publish_time": row["publish_time"] or "",
             "link": row["link"] or "",
+            "want_count": row["want_count"] if "want_count" in row.keys() else None,
         }
         for row in rows
         if parse_price_value(row["price"]) is not None

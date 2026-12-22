@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from collections import defaultdict
 from datetime import datetime
 from statistics import median
@@ -16,6 +17,7 @@ from src.infrastructure.persistence.sqlite_connection import sqlite_connection
 
 PRICE_HISTORY_DIR = "price_history"
 DEFAULT_HISTORY_WINDOW_DAYS = 30
+_WANT_COUNT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*(万)?")
 
 
 def normalize_keyword_slug(keyword: str) -> str:
@@ -50,6 +52,33 @@ def parse_price_value(value: Any) -> Optional[float]:
         return None
 
 
+def parse_want_count(value: Any) -> Optional[int]:
+    """解析闲鱼「想要」人数（支持 int / '12人想要' / '1.2万' / '100+' / 'NaN' -> None）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)) or float(value) < 0:
+            return None
+        return int(round(float(value)))
+
+    text = str(value).strip().replace(",", "")
+    if not text or text.lower() in {"nan", "none", "null", "n/a", "-", "暂无", "未知"}:
+        return None
+
+    match = _WANT_COUNT_RE.search(text)
+    if not match:
+        return None
+    try:
+        num = float(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    if match.group(2) == "万":
+        num *= 10000.0
+    return int(round(num))
+
+
 def _safe_iso_datetime(value: Optional[str]) -> str:
     if value:
         return value
@@ -75,6 +104,10 @@ def _build_snapshot_record(
     if not unique_id or price_value is None:
         return None
 
+    raw_want = item.get("“想要”人数")
+    if raw_want is None:
+        raw_want = item.get("want_count")
+
     return {
         "snapshot_time": snapshot_time,
         "snapshot_day": _to_day(snapshot_time),
@@ -90,6 +123,7 @@ def _build_snapshot_record(
         "seller": item.get("卖家昵称") or "",
         "publish_time": item.get("发布时间") or "",
         "link": link,
+        "want_count": parse_want_count(raw_want),
     }
 
 
@@ -131,8 +165,8 @@ def record_market_snapshots(
                 INSERT OR IGNORE INTO price_snapshots (
                     keyword_slug, keyword, task_name, snapshot_time, snapshot_day,
                     run_id, item_id, title, price, price_display, tags_json, region,
-                    seller, publish_time, link
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    seller, publish_time, link, want_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     keyword_slug,
@@ -150,6 +184,7 @@ def record_market_snapshots(
                     record.get("seller", ""),
                     record.get("publish_time", ""),
                     record.get("link", ""),
+                    record.get("want_count"),
                 ),
             )
         conn.commit()
@@ -186,6 +221,7 @@ def load_price_snapshots(keyword: str) -> list[dict]:
                 "seller": row["seller"],
                 "publish_time": row["publish_time"],
                 "link": row["link"],
+                "want_count": row["want_count"] if "want_count" in row.keys() else None,
             }
         )
     return snapshots

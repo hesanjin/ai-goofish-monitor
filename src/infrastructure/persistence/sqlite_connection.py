@@ -87,6 +87,7 @@ SCHEMA_STATEMENTS = (
         seller TEXT,
         publish_time TEXT,
         link TEXT,
+        want_count INTEGER,
         UNIQUE(keyword_slug, run_id, item_id)
     )
     """,
@@ -143,6 +144,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     for statement in SCHEMA_STATEMENTS:
         conn.execute(statement)
     _migrate_result_items_status(conn)
+    _migrate_price_snapshots_want_count(conn)
     conn.commit()
 
 
@@ -164,6 +166,23 @@ def _migrate_result_items_status(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_results_filename_status_crawl"
         " ON result_items(result_filename, status, crawl_time DESC)"
+    )
+
+
+def _migrate_price_snapshots_want_count(conn: sqlite3.Connection) -> None:
+    """为 price_snapshots 表添加 want_count 列（幂等，老库升级不丢数据）。"""
+    row = conn.execute(
+        "SELECT value FROM app_metadata WHERE key = 'migration:price_snapshots_want_count'"
+    ).fetchone()
+    if row is not None:
+        return
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(price_snapshots)").fetchall()]
+    if "want_count" not in cols:
+        conn.execute(
+            "ALTER TABLE price_snapshots ADD COLUMN want_count INTEGER"
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO app_metadata(key, value) VALUES ('migration:price_snapshots_want_count', 'done')"
     )
 
 
