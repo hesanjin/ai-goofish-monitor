@@ -2,7 +2,25 @@ import json
 from datetime import datetime
 
 from src.config import AI_DEBUG_MODE
+from src.services.price_history_service import parse_want_count
 from src.utils import safe_get
+
+
+async def _extract_search_want_count(main_data: dict, click_params: dict):
+    """优先从 fishTags.r3（labelId=9 / 含“想要”）提取真实想要人数，缺失时回退 clickParam.args.wantNum。"""
+    r3_tags = await safe_get(main_data, "fishTags", "r3", "tagList", default=[])
+    if isinstance(r3_tags, list):
+        for tag_item in r3_tags:
+            tag_data = await safe_get(tag_item, "data", default={})
+            if not isinstance(tag_data, dict):
+                continue
+            label_id = str(tag_data.get("labelId") or "").strip()
+            content = str(tag_data.get("content") or "").strip()
+            if label_id == "9" or "想要" in content:
+                parsed = parse_want_count(content)
+                if parsed is not None:
+                    return parsed
+    return await safe_get(click_params, "wantNum", default="NaN")
 
 
 async def _parse_search_results_json(json_data: dict, source: str) -> list:
@@ -35,7 +53,7 @@ async def _parse_search_results_json(json_data: dict, source: str) -> list:
             pub_time_ts = click_params.get("publishTime", "")
             item_id = await safe_get(main_data, "itemId", default="未知ID")
             original_price = await safe_get(main_data, "oriPrice", default="暂无")
-            wants_count = await safe_get(click_params, "wantNum", default='NaN')
+            wants_count = await _extract_search_want_count(main_data, click_params)
 
 
             tags = []

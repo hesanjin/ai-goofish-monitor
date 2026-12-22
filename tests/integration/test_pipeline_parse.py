@@ -21,6 +21,110 @@ def test_parse_search_results(load_json_fixture):
     assert item["商品链接"].startswith("https://www.goofish.com/")
 
 
+def test_parse_search_results_prefers_fish_tags_r3_want_count():
+    raw = {
+        "data": {
+            "resultList": [
+                {
+                    "data": {
+                        "item": {
+                            "main": {
+                                "targetUrl": "fleamarket://item?id=9001",
+                                "clickParam": {
+                                    "args": {
+                                        "publishTime": "1734768000000",
+                                        "wantNum": "0",
+                                    }
+                                },
+                                "exContent": {
+                                    "itemId": "9001",
+                                    "title": "大疆 Pocket 3 个人自用",
+                                    "price": [{"text": "¥"}, {"text": "2680"}],
+                                    "area": "上海",
+                                    "userNickName": "个人卖家",
+                                    "fishTags": {
+                                        "r3": {
+                                            "tagList": [
+                                                {
+                                                    "data": {
+                                                        "labelId": "9",
+                                                        "type": "text",
+                                                        "content": "25人想要",
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                },
+                            }
+                        }
+                    }
+                },
+                {
+                    "data": {
+                        "item": {
+                            "main": {
+                                "targetUrl": "fleamarket://item?id=9002",
+                                "clickParam": {
+                                    "args": {
+                                        "publishTime": "1734768000000",
+                                        "wantNum": "0",
+                                    }
+                                },
+                                "exContent": {
+                                    "itemId": "9002",
+                                    "title": "大疆 Pocket 3 热门",
+                                    "price": [{"text": "¥"}, {"text": "2500"}],
+                                    "area": "北京",
+                                    "userNickName": "个人卖家2",
+                                    "fishTags": {
+                                        "r3": {
+                                            "tagList": [
+                                                {
+                                                    "data": {
+                                                        "labelId": "9",
+                                                        "type": "text",
+                                                        "content": "1.2万人想要",
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                },
+                            }
+                        }
+                    }
+                },
+                {
+                    "data": {
+                        "item": {
+                            "main": {
+                                "targetUrl": "fleamarket://item?id=9003",
+                                "clickParam": {
+                                    "args": {
+                                        "publishTime": "1734768000000",
+                                        "wantNum": "0",
+                                    }
+                                },
+                                "exContent": {
+                                    "itemId": "9003",
+                                    "title": "大疆 Pocket 3 刚发布无想要标签",
+                                    "price": [{"text": "¥"}, {"text": "2900"}],
+                                    "area": "深圳",
+                                    "userNickName": "个人卖家3",
+                                    "fishTags": {},
+                                },
+                            }
+                        }
+                    }
+                },
+            ]
+        }
+    }
+    items = asyncio.run(_parse_search_results_json(raw, source="第 1 页"))
+    assert [i["“想要”人数"] for i in items] == [25, 12000, "0"]
+
+
 def test_parse_user_head_and_items(load_json_fixture):
     head_json = load_json_fixture("user_head.json")
     items_json = load_json_fixture("user_items.json")
