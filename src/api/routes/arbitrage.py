@@ -34,6 +34,12 @@ from src.services.arbitrage_hot_catalog import (
     list_catalog_categories,
     resolve_account_state_file,
 )
+from src.services.arbitrage_hot_planner import (
+    HotPlannerSettings,
+    get_daily_hot_plan,
+    load_hot_settings,
+    save_hot_settings,
+)
 from src.services.arbitrage_service import (
     ArbitrageConfig,
     DEFAULT_SAMPLING_COOLDOWN_MINUTES,
@@ -101,8 +107,19 @@ class PromoteArbitrageRequest(BaseModel):
 class ImportHotCatalogRequest(BaseModel):
     categories: Optional[list[str]] = None
     account: Optional[str] = None
-    max_pages: int = DEFAULT_SAMPLING_MAX_PAGES
+    max_pages: Optional[int] = None
     update: bool = False
+
+
+class HotSettingsUpdateRequest(BaseModel):
+    daily_budget: int = 20
+    window_start: str = "05:00"
+    window_end: str = "01:00"
+    min_gap_minutes: int = 12
+    rest_days_per_week: int = 1
+    max_pages: int = DEFAULT_SAMPLING_MAX_PAGES
+    hot_want_threshold: int = 10
+    sampling_account: str = DEFAULT_HOT_SAMPLING_ACCOUNT
 
 
 def _resolve_db_path(task_service: TaskService) -> Optional[str]:
@@ -898,7 +915,11 @@ async def import_digital_hot_catalog(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    account_ref = (payload.account or "").strip() or DEFAULT_HOT_SAMPLING_ACCOUNT
+    db_path = _resolve_db_path(task_service)
+    hot_settings = load_hot_settings(db_path=db_path)
+    account_ref = (payload.account or "").strip() or hot_settings.sampling_account or DEFAULT_HOT_SAMPLING_ACCOUNT
+    effective_max_pages = payload.max_pages if payload.max_pages is not None else hot_settings.max_pages
+
     try:
         resolved_account_file = resolve_account_state_file(
             account_ref,
@@ -919,7 +940,7 @@ async def import_digital_hot_catalog(
         try:
             task_create = build_sampling_task_create(
                 kw,
-                max_pages=payload.max_pages,
+                max_pages=effective_max_pages,
                 account_state_file=resolved_account_file,
                 disable_cron=True,
             )
@@ -957,6 +978,8 @@ async def import_digital_hot_catalog(
 
     if created or updated:
         await _reload_scheduler_and_notify(task_service, scheduler_service)
+        if hasattr(scheduler_service, "ensure_today_hot_plan_scheduled"):
+            scheduler_service.ensure_today_hot_plan_scheduled()
 
     return {
         "message": (
@@ -970,4 +993,70 @@ async def import_digital_hot_catalog(
         "skipped": skipped,
         "total_selected": len(catalog_pairs),
     }
+
+
+@router.get("/hot/settings", response_model=dict)
+async def get_hot_planner_settings(
+    task_service: TaskService = Depends(get_task_service),
+):
+    """读取电子数码热销每日随机计划器设置。"""
+    db_path = _resolve_db_path(task_service)
+    settings = load_hot_settings(db_path=db_path)
+    return {
+        "settings": settings.to_dict(),
+        "categories": list_catalog_categories(),
+    }
+
+
+@router.put("/hot/settings", response_model=dict)
+async def update_hot_planner_settings(
+    payload: HotSettingsUpdateRequest,
+    task_service: TaskService = Depends(get_task_service),
+):
+    """更新电子数码热销每日随机计划器设置（严格校验参数范围与采样账号存在性）。"""
+    db_path = _resolve_db_path(task_service)
+    new_settings = HotPlannerSettings(
+        daily_budget=payload.daily_budget,
+        window_start=payload.window_start,
+        window_end=payload.window_end,
+        min_gap_minutes=payload.min_gap_minutes,
+        rest_days_per_week=payload.rest_days_per_week,
+        max_pages=payload.max_pages,
+        hot_want_threshold=payload.hot_want_threshold,
+        sampling_account=payload.sampling_account,
+    )
+    try:
+        saved = save_hot_settings(
+            new_settings,
+            db_path=db_path,
+            state_dir=_resolve_state_dir(),
+            check_account_exists=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "message": "热销采样计划设置已保存。",
+        "settings": saved.to_dict(),
+    }
+
+
+@router.get("/hot/plan", response_model=dict)
+async def get_hot_daily_plan(
+    plan_date: Optional[str] = Query(default=None, description="计划日期 YYYY-MM-DD（默认今日）"),
+    task_service: TaskService = Depends(get_task_service),
+):
+    """查询当日（或指定日期）电子数码热销随机采样计划及执行状态。"""
+    if plan_date is not None:
+        try:
+            datetime.strptime(plan_date.strip(), "%Y-%m-%d")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="plan_date 格式无效，请使用 YYYY-MM-DD。"
+            ) from exc
+        plan_date = plan_date.strip()
+
+    db_path = _resolve_db_path(task_service)
+    return get_daily_hot_plan(plan_date, db_path=db_path)
+
 

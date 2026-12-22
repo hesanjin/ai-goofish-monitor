@@ -82,6 +82,10 @@ async def lifespan(app: FastAPI):
 
     # 加载定时任务
     await scheduler_service.reload_jobs(tasks_list)
+    if hasattr(scheduler_service, "configure_hot_planner"):
+        scheduler_service.configure_hot_planner(
+            lambda: TaskService(SqliteTaskRepository())
+        )
     scheduler_service.start()
 
     print("应用启动完成")

@@ -108,3 +108,63 @@ def test_hot_import_catalog_idempotent_account_validation_and_no_fixed_cron(hot_
         assert task["max_pages"] == 3
         assert task["cron"] is None
         assert task["account_strategy"] == "fixed"
+
+
+def test_hot_settings_and_plan_endpoints(hot_context):
+    client = hot_context["client"]
+
+    # 1. 默认设置读取
+    res_get = client.get("/api/arbitrage/hot/settings")
+    assert res_get.status_code == 200
+    body = res_get.json()
+    assert body["settings"]["daily_budget"] == 20
+    assert body["settings"]["window_start"] == "05:00"
+    assert body["settings"]["window_end"] == "01:00"
+    assert body["settings"]["min_gap_minutes"] == 12
+    assert body["settings"]["rest_days_per_week"] == 1
+    assert body["settings"]["sampling_account"] == "account_1"
+    assert len(body["categories"]) == 4
+
+    # 2. 更新非法设置（不存在账号 / 窗口过短）-> 400
+    bad_acc = client.put(
+        "/api/arbitrage/hot/settings",
+        json={"sampling_account": "ghost_acc"},
+    )
+    assert bad_acc.status_code == 400
+
+    bad_win = client.put(
+        "/api/arbitrage/hot/settings",
+        json={"window_start": "10:00", "window_end": "12:00", "sampling_account": "account_1"},
+    )
+    assert bad_win.status_code == 400
+
+    # 3. 合法更新保存
+    res_put = client.put(
+        "/api/arbitrage/hot/settings",
+        json={
+            "daily_budget": 35,
+            "window_start": "06:00",
+            "window_end": "00:30",
+            "min_gap_minutes": 15,
+            "rest_days_per_week": 2,
+            "max_pages": 2,
+            "hot_want_threshold": 12,
+            "sampling_account": "account_1",
+        },
+    )
+    assert res_put.status_code == 200
+    saved = res_put.json()["settings"]
+    assert saved["daily_budget"] == 35
+    assert saved["high_budget_warning"] is True
+    assert saved["hot_want_threshold"] == 12
+
+    # 4. 查询计划（空库返回 generated=False，非法日期返回 400）
+    bad_date = client.get("/api/arbitrage/hot/plan", params={"plan_date": "2026/12/22"})
+    assert bad_date.status_code == 400
+
+    plan_res = client.get("/api/arbitrage/hot/plan", params={"plan_date": "2026-12-22"})
+    assert plan_res.status_code == 200
+    plan_data = plan_res.json()
+    assert plan_data["plan_date"] == "2026-12-22"
+    assert plan_data["items"] == []
+

@@ -98,6 +98,19 @@ SCHEMA_STATEMENTS = (
         updated_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS arbitrage_hot_plan (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plan_date TEXT NOT NULL,
+        keyword TEXT NOT NULL,
+        planned_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'planned',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE(plan_date, keyword)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_tasks_name ON tasks(task_name)",
     """
     CREATE INDEX IF NOT EXISTS idx_results_filename_crawl
@@ -122,6 +135,10 @@ SCHEMA_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_snapshots_keyword_item_time
     ON price_snapshots(keyword_slug, item_id, snapshot_time DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_hot_plan_date_time
+    ON arbitrage_hot_plan(plan_date, planned_at ASC)
     """,
 )
 
