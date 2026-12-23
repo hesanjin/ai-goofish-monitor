@@ -1,7 +1,7 @@
 """
 实物二手标准品套利分析服务：
 - 严格隔离 [行情采样] 快照，防止限价蹲货快照污染市场基线
-- 四层实物噪音清洗（配件词豁免 / 异常故障词 / 自定义黑名单 / 双侧离群截断）
+- 实物噪音清洗（配件词豁免 / 异常故障词与否定豁免 / 商家与多规格引流识别 / 自定义黑名单 / 双侧离群截断）
 - 分位数定价（P25/P40/P50/P75）、规格混杂度熔断、散户占比与上新活跃度
 - 个人急出连续降价抄底单检测
 """
@@ -33,6 +33,7 @@ from src.services.result_blacklist_service import (
 MARKET_SAMPLING_PREFIX = "[行情采样]"
 SNIPE_TASK_PREFIX = "[蹲货狙击]"
 SAMPLING_SILENT_RULE = "__ARBITRAGE_SAMPLE_SILENT__"
+DEALER_REJECTION_PREFIX = "疑似商家:"
 
 DEFAULT_SAMPLING_MAX_PAGES = 2
 DEFAULT_SNIPE_MAX_PAGES = 1
@@ -93,10 +94,32 @@ _DEVICE_OWNERSHIP_HINTS = (
     "主机",
 )
 
-_NEGATION_PREFIX = r"(?<!无)(?<!没有)(?<!没)(?<!非)(?<!不是)(?<!不)(?<!零)(?<!免)(?<!无任何)(?<!没有任何)"
+_NEGATION_PHRASES: tuple[str, ...] = (
+    "无任何",
+    "没有任何",
+    "不需要",
+    "不用",
+    "无需",
+    "不需",
+    "不要",
+    "不是",
+    "并非",
+    "绝非",
+    "没有",
+    "告别",
+    "拒绝",
+    "杜绝",
+    "无",
+    "没",
+    "非",
+    "不",
+    "零",
+    "免",
+)
+_NEGATION_PREFIX = "".join(f"(?<!{re.escape(p)})" for p in _NEGATION_PHRASES)
 _GIFT_PREFIX = r"(?<![送附赠带含配贴装有加])"
 
-# 需防否定词误杀（如“无进水”“没有隐藏ID”“非卡贴机”“没有配置锁”）的残次/风险词
+# 需防否定词误杀（如“无进水”“没有隐藏ID”“不需要卡贴”“非监管机”）的残次/风险词
 DEFAULT_NEGATABLE_DEFECT_TERMS: tuple[str, ...] = (
     "进水",
     "漏液",
@@ -108,6 +131,8 @@ DEFAULT_NEGATABLE_DEFECT_TERMS: tuple[str, ...] = (
     "卡贴",
     "配置锁",
     "隐藏id",
+    "监管机",
+    "妖机",
     "暗病",
     "不开机",
 )
@@ -131,12 +156,67 @@ DEFAULT_NON_SALE_TERMS: tuple[str, ...] = (
     "坏的",
     "仅展示",
     "置换",
-    "妖机",
-    "监管机",
     "无面容",
     "无指纹",
     "报废",
     "零件机",
+)
+
+# 高置信度职业商家/贩子昵称特征词
+DEALER_SELLER_NAME_KEYWORDS: tuple[str, ...] = (
+    "数码",
+    "科技",
+    "手机社",
+    "手机店",
+    "通讯",
+    "电讯",
+    "工作室",
+    "严选",
+    "优选",
+    "专卖",
+    "商行",
+    "贸易",
+    "批发",
+    "回收",
+    "二手店",
+    "电玩",
+    "旗舰店",
+    "直营",
+    "官方店",
+    "数码馆",
+    "手机馆",
+    "好物社",
+    "优品",
+)
+
+# 高置信度职业商家/批量出货标题话术特征词
+DEALER_TITLE_KEYWORDS: tuple[str, ...] = (
+    "批量出",
+    "批量",
+    "大量现货",
+    "现货秒发",
+    "同城自提",
+    "同城可以自提",
+    "同城可自提",
+    "私聊客服",
+    "联系客服",
+    "下单送",
+    "店铺质保",
+    "批发价",
+    "支持分期",
+    "实体店",
+    "实体门店",
+)
+
+_MULTI_UNIT_DEALER_RE = re.compile(
+    r"(?:一共|共有|还有|现货|库存|多台)\s*(?:有\s*)?[2-9]\d*\s*台"
+)
+
+# 仅匹配常见存储容量（ROM: 32G~512G / 1T~2T），避免误把 5G 网络或 8G/16G 内存当成存储规格
+_STORAGE_CAPACITY_RE = re.compile(
+    r"(?<![a-z0-9])(32|64|128|256|512)\s*gb?(?![a-z0-9])"
+    r"|(?<![a-z0-9])(1|2)\s*tb?(?![a-z0-9])",
+    re.IGNORECASE,
 )
 
 
@@ -462,11 +542,82 @@ def list_arbitrage_keywords(
     return merged
 
 
+def _has_unnegated_term(text: str, term: str) -> bool:
+    """判断风险词在文本中是否至少出现一次未被否定词修饰的命中。"""
+    for match in re.finditer(re.escape(term), text):
+        prefix = text[max(0, match.start() - 8) : match.start()].rstrip(
+            " \t\r\n:：,，、/|-"
+        )
+        if not prefix.endswith(_NEGATION_PHRASES):
+            return True
+    return False
+
+
+def _extract_storage_capacities_gb(text: str) -> set[int]:
+    """提取文本中出现的存储容量（统一折算为 GB，忽略 5G 网络及 8G/16G 内存）。"""
+    capacities: set[int] = set()
+    for match in _STORAGE_CAPACITY_RE.finditer(text or ""):
+        gb_part, tb_part = match.group(1), match.group(2)
+        if gb_part:
+            capacities.add(int(gb_part))
+        elif tb_part:
+            capacities.add(int(tb_part) * 1024)
+    return capacities
+
+
+def _format_capacity_gb(gb: int) -> str:
+    if gb >= 1024 and gb % 1024 == 0:
+        return f"{gb // 1024}T"
+    return f"{gb}G"
+
+
+def _match_multi_spec_bait(title: str, keyword: str) -> Optional[str]:
+    """当搜索词指定单一存储容量时，拦截多容量混卖引流或明显容量不符的帖子。"""
+    keyword_caps = _extract_storage_capacities_gb(keyword)
+    if len(keyword_caps) != 1:
+        return None
+    target_cap = next(iter(keyword_caps))
+    title_caps = _extract_storage_capacities_gb(title)
+    if not title_caps:
+        return None
+    if len(title_caps) >= 2:
+        joined = "/".join(_format_capacity_gb(c) for c in sorted(title_caps))
+        return f"多规格引流:{joined}"
+    only_cap = next(iter(title_caps))
+    if only_cap != target_cap:
+        return (
+            f"规格不符:{_format_capacity_gb(only_cap)}"
+            f"(非{_format_capacity_gb(target_cap)})"
+        )
+    return None
+
+
+def detect_dealer_signal(seller: str, title: str) -> Optional[str]:
+    """基于卖家昵称与标题商业话术识别高置信度职业商家/贩子。"""
+    lower_seller = (seller or "").strip().lower()
+    if lower_seller:
+        for kw in DEALER_SELLER_NAME_KEYWORDS:
+            if kw in lower_seller:
+                return f"{DEALER_REJECTION_PREFIX}昵称({kw})"
+
+    lower_title = (title or "").lower()
+    if lower_title:
+        for kw in DEALER_TITLE_KEYWORDS:
+            if kw in lower_title:
+                return f"{DEALER_REJECTION_PREFIX}话术({kw})"
+        multi_match = _MULTI_UNIT_DEALER_RE.search(lower_title)
+        if multi_match:
+            return f"{DEALER_REJECTION_PREFIX}多台({multi_match.group(0)})"
+
+    return None
+
+
 def _match_text_exclusion(
     title: str,
     *,
     keyword: str,
     extra_blacklist: list[str],
+    seller: str = "",
 ) -> Optional[str]:
     lower_title = (title or "").lower()
     lower_keyword = (keyword or "").lower()
@@ -484,7 +635,7 @@ def _match_text_exclusion(
     for term in DEFAULT_NEGATABLE_DEFECT_TERMS:
         if term in lower_keyword:
             continue
-        if re.search(rf"{_NEGATION_PREFIX}{re.escape(term)}", lower_title):
+        if _has_unnegated_term(lower_title, term):
             return f"故障/风险词:{term}"
 
     for term in DEFAULT_HARD_ACCESSORY_TERMS:
@@ -496,7 +647,9 @@ def _match_text_exclusion(
     has_device_hint = any(hint in lower_title for hint in _DEVICE_OWNERSHIP_HINTS)
     if not has_device_hint:
         for term in SOFT_ACCESSORY_TERMS:
-            if term in lower_keyword or any(ch in lower_keyword for ch in ("壳", "膜", "套", "包", "线") if ch in term):
+            if term in lower_keyword or any(
+                ch in lower_keyword for ch in ("壳", "膜", "套", "包", "线") if ch in term
+            ):
                 continue
             if re.search(rf"{_GIFT_PREFIX}{re.escape(term)}", lower_title):
                 return f"配件词:{term}"
@@ -508,6 +661,14 @@ def _match_text_exclusion(
         )
         if matched:
             return f"黑名单:{matched[0]}"
+
+    dealer_reason = detect_dealer_signal(seller, title)
+    if dealer_reason:
+        return dealer_reason
+
+    spec_reason = _match_multi_spec_bait(title, keyword)
+    if spec_reason:
+        return spec_reason
 
     return None
 
@@ -550,7 +711,7 @@ def clean_market_items(
     config: ArbitrageConfig,
     extra_blacklist: Optional[list[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[RejectedItem]]:
-    """四层实物噪音清洗：文本规则 → 自定义黑名单 → 引流低价截断 → IQR 离群截断。"""
+    """实物噪音清洗：文本/风险/配件 → 黑名单/商家/多规格引流 → 引流低价截断 → IQR 离群截断。"""
     blacklist = normalize_blacklist_keywords(extra_blacklist or [])
     stage1_valid: list[dict[str, Any]] = []
     rejected: list[RejectedItem] = []
@@ -572,6 +733,7 @@ def clean_market_items(
             title,
             keyword=keyword,
             extra_blacklist=blacklist,
+            seller=seller,
         )
         if exclusion_reason:
             rejected.append(
@@ -682,7 +844,12 @@ def detect_urgent_price_drops(
         if seller and seller in dealer_sellers:
             continue
         title = str(latest.get("title") or "")
-        if _match_text_exclusion(title, keyword=keyword, extra_blacklist=blacklist):
+        if _match_text_exclusion(
+            title,
+            keyword=keyword,
+            extra_blacklist=blacklist,
+            seller=seller,
+        ):
             continue
 
         prices = [float(r["price"]) for r in history if parse_price_value(r.get("price")) is not None]
@@ -793,19 +960,29 @@ def analyze_keyword_arbitrage(
     if p25 is not None and p75 is not None and p50 and p50 > 0:
         dispersion_ratio = round((p75 - p25) / p50, 4)
 
+    dealer_rejected_items = [
+        r for r in rejected_items if r.reason.startswith(DEALER_REJECTION_PREFIX)
+    ]
     seller_counter = Counter(
         str(item.get("seller") or "").strip() or f"anon:{item.get('item_id')}"
         for item in valid_items
     )
-    unique_sellers = len(seller_counter)
-    retail_seller_ratio = (
-        round(unique_sellers / len(valid_items), 4) if valid_items else None
-    )
-    dealer_sellers = {
+    multi_post_dealers = {
         seller
         for seller, count in seller_counter.items()
         if count >= 2 and not seller.startswith("anon:")
     }
+    flagged_dealers = {
+        (r.seller.strip() or f"dealer_anon:{r.item_id}")
+        for r in dealer_rejected_items
+    }
+    dealer_sellers = multi_post_dealers | flagged_dealers
+
+    unique_sellers = len(seller_counter)
+    market_pool_count = len(valid_items) + len(dealer_rejected_items)
+    retail_seller_ratio = (
+        round(unique_sellers / market_pool_count, 4) if market_pool_count > 0 else None
+    )
 
     fresh_24h_ratio: Optional[float] = None
     fresh_72h_ratio: Optional[float] = None
@@ -848,10 +1025,21 @@ def analyze_keyword_arbitrage(
                 )
             )
 
-    if len(valid_items) < cfg.min_samples:
+    if market_pool_count < cfg.min_samples:
         verdict = "WATCH"
         verdict_reason = (
             f"有效清洗后样本仅 {len(valid_items)} 条（需 ≥ {cfg.min_samples} 条），建议继续采样"
+        )
+    elif retail_seller_ratio is not None and retail_seller_ratio < cfg.min_retail_ratio:
+        verdict = "SKIP"
+        verdict_reason = (
+            f"散户卖家占比 {retail_seller_ratio * 100:.1f}% < {cfg.min_retail_ratio * 100:.0f}%，"
+            "职业贩子控盘较重"
+        )
+    elif len(valid_items) < cfg.min_samples:
+        verdict = "WATCH"
+        verdict_reason = (
+            f"剔除商家后有效个人样本仅 {len(valid_items)} 条（需 ≥ {cfg.min_samples} 条），建议继续采样"
         )
     elif dispersion_ratio is not None and dispersion_ratio > cfg.max_dispersion_ratio:
         verdict = "MIXED_SKU"
@@ -862,12 +1050,6 @@ def analyze_keyword_arbitrage(
     elif p40 is None or p40 < cfg.min_anchor_price:
         verdict = "SKIP"
         verdict_reason = f"快出锚点价 P40=¥{p40 or 0:.0f} 低于门槛 ¥{cfg.min_anchor_price:.0f}，邮费占比过高"
-    elif retail_seller_ratio is not None and retail_seller_ratio < cfg.min_retail_ratio:
-        verdict = "SKIP"
-        verdict_reason = (
-            f"散户卖家占比 {retail_seller_ratio * 100:.1f}% < {cfg.min_retail_ratio * 100:.0f}%，"
-            "职业贩子控盘较重"
-        )
     elif estimated_net_profit is None or estimated_net_profit < cfg.min_net_profit:
         verdict = "SKIP"
         verdict_reason = (

@@ -97,6 +97,12 @@ def test_clean_market_items_keeps_negated_defects_and_gift_accessories():
             "seller": "u2",
         },
         {
+            "item_id": "good3",
+            "title": "外版无锁 iPhone SE3 128G 不需要卡贴 无需卡贴 绝非监管机 并非有锁 拒绝妖机",
+            "price": 1260,
+            "seller": "u7",
+        },
+        {
             "item_id": "bad_defect",
             "title": "iPhone SE3 128G 进水修过 屏幕漏液",
             "price": 700,
@@ -120,14 +126,127 @@ def test_clean_market_items_keeps_negated_defects_and_gift_accessories():
             "price": 660,
             "seller": "u6",
         },
+        {
+            "item_id": "bad_supervised",
+            "title": "iPhone SE3 128G 外版 监管机 带锁便宜出",
+            "price": 599,
+            "seller": "u8",
+        },
     ]
     valid, rejected = clean_market_items(
         items,
         keyword="iphone se3",
         config=ArbitrageConfig(),
     )
-    assert {i["item_id"] for i in valid} == {"good1", "good2"}
-    assert {r.item_id for r in rejected} == {"bad_defect", "bad_acc", "bad_recycle", "bad_mdm"}
+    assert {i["item_id"] for i in valid} == {"good1", "good2", "good3"}
+    assert {r.item_id for r in rejected} == {
+        "bad_defect",
+        "bad_acc",
+        "bad_recycle",
+        "bad_mdm",
+        "bad_supervised",
+    }
+
+
+def test_clean_market_items_filters_dealers_and_multi_spec_bait(tmp_path: Path):
+    items = [
+        {
+            "item_id": "personal_ok",
+            "title": "苹果iPhone SE3 红色 128G 无锁全网通5G 个人自用成色好",
+            "price": 820,
+            "seller": "上山落草",
+        },
+        {
+            "item_id": "dealer_name_1",
+            "title": "出原装的苹果se3 内存128g外版无锁 支持esim",
+            "price": 399,
+            "seller": "矢量科技",
+        },
+        {
+            "item_id": "dealer_name_2",
+            "title": "苹果SE3 纯无锁 iPhone se3 128G 外版美版日版",
+            "price": 485,
+            "seller": "渤海数码",
+        },
+        {
+            "item_id": "dealer_title_batch",
+            "title": "批量出苹果 SE3 128G 红色 外版无锁 不需要卡贴 同城可以自提",
+            "price": 769,
+            "seller": "普通昵称A",
+        },
+        {
+            "item_id": "dealer_multi_unit",
+            "title": "苹果se三代128G，128的一共有2台，外版无锁",
+            "price": 499,
+            "seller": "普通昵称B",
+        },
+        {
+            "item_id": "multi_spec_bait",
+            "title": "iPhone SE3 64G，128G 性能之王 外版无锁",
+            "price": 526,
+            "seller": "普通昵称C",
+        },
+        {
+            "item_id": "wrong_capacity",
+            "title": "个人自用 iPhone SE3 64G 外版无锁",
+            "price": 550,
+            "seller": "普通昵称D",
+        },
+    ]
+
+    valid, rejected = clean_market_items(
+        items,
+        keyword="iphone se3 128g 外版 无锁",
+        config=ArbitrageConfig(),
+    )
+    assert [i["item_id"] for i in valid] == ["personal_ok"]
+    reasons = {r.item_id: r.reason for r in rejected}
+    assert reasons["dealer_name_1"].startswith("疑似商家:昵称(")
+    assert reasons["dealer_name_2"].startswith("疑似商家:昵称(")
+    assert reasons["dealer_title_batch"].startswith("疑似商家:话术(")
+    assert reasons["dealer_multi_unit"].startswith("疑似商家:多台(")
+    assert reasons["multi_spec_bait"] == "多规格引流:64G/128G"
+    assert reasons["wrong_capacity"] == "规格不符:64G(非128G)"
+
+    # 商家占比较高（10 个人 + 10 商家 -> 散户占比 50% < 60%）应直接判 SKIP，而非误判 WATCH 或 GO
+    db_path = str(tmp_path / "dealer_dominance.sqlite3")
+    rows = []
+    for idx in range(10):
+        rows.append(
+            {
+                "keyword": "iphone se3 128g",
+                "task_name": "[行情采样] iphone se3 128g",
+                "snapshot_time": "2026-12-20T09:00:00",
+                "run_id": "r1",
+                "item_id": f"p_{idx}",
+                "title": f"个人自用 iPhone SE3 128G 国行无锁 #{idx}",
+                "price": 850 + idx * 10,
+                "seller": f"个人卖家_{idx}",
+            }
+        )
+    for idx in range(10):
+        rows.append(
+            {
+                "keyword": "iphone se3 128g",
+                "task_name": "[行情采样] iphone se3 128g",
+                "snapshot_time": "2026-12-20T09:00:00",
+                "run_id": "r1",
+                "item_id": f"d_{idx}",
+                "title": f"iPhone SE3 128G 外版无锁 成色好 #{idx}",
+                "price": 450 + idx * 10,
+                "seller": f"测试数码_{idx}",
+            }
+        )
+    _insert_snapshots(db_path, rows)
+
+    report = analyze_keyword_arbitrage("iphone se3 128g", db_path=db_path)
+    assert report.verdict == "SKIP"
+    assert "职业贩子控盘较重" in report.verdict_reason
+    assert report.valid_item_count == 10
+    assert report.dealer_seller_count == 10
+    assert report.retail_seller_ratio == 0.5
+    # 锚点 P40 仅由纯个人样本计算，不受 450~540 商家低价贴拉偏
+    assert report.p40 is not None and report.p40 >= 850
 
 
 def test_analyze_keyword_isolates_sampling_snapshots_and_detects_go_and_drops(tmp_path: Path):
@@ -544,4 +663,3 @@ def test_valid_items_top20_cooldown_and_keyword_merge(tmp_path):
         db_path=db_path,
     )
     assert merged == ["switch oled", "iPhone SE3 128G"]
-
