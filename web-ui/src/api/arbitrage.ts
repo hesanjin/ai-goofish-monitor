@@ -113,6 +113,7 @@ export interface SeedArbitragePayload {
   max_pages?: number
   account_state_file?: string | null
   cron?: string | null
+  disable_cron?: boolean
   update?: boolean
 }
 
@@ -121,6 +122,28 @@ export interface SeedArbitrageResponse {
   created: Array<Record<string, unknown>>
   updated: Array<Record<string, unknown>>
   skipped: string[]
+}
+
+export interface ExpandKeywordsPayload {
+  direction: string
+  min_price?: number
+  max_price?: number
+  exclude_hints?: string
+  count?: number
+}
+
+export interface ExpandedKeywordItem {
+  keyword: string
+  category: string
+  reason: string
+  estimated_price_range: string
+  already_exists: boolean
+}
+
+export interface ExpandKeywordsResponse {
+  direction: string
+  items: ExpandedKeywordItem[]
+  total: number
 }
 
 export interface SampleOnceResponse {
@@ -197,6 +220,16 @@ export async function seedArbitrageKeywords(
   })
 }
 
+export async function expandArbitrageKeywords(
+  payload: ExpandKeywordsPayload,
+): Promise<ExpandKeywordsResponse> {
+  return await http('/api/arbitrage/expand-keywords', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function triggerArbitrageSampleOnce(
   keyword: string,
   cooldownMinutes = 30,
@@ -236,6 +269,7 @@ export async function deleteArbitrageKeyword(
 
 export interface HotCatalogCategory {
   category: string
+  tier?: 'core' | 'niche' | string
   keywords: string[]
   count: number
 }
@@ -352,6 +386,7 @@ export interface HotDailyPlanResponse {
 
 export interface ImportHotCatalogPayload {
   categories?: string[]
+  include_niche?: boolean
   account?: string
   max_pages?: number
   update?: boolean
@@ -420,4 +455,3 @@ export async function getHotDailyPlan(
     params: planDate ? { plan_date: planDate } : {},
   })
 }
-

@@ -2,11 +2,10 @@
 选品比价工作台 API 路由
 
 将 CLI 的「加选品词 → 看比价榜/明细 → 护号单次采样 → 转蹲货/移除」能力
-暴露为 6 个轻量 REST 接口，复用现有 TaskService / ProcessService / SchedulerService。
+暴露为轻量 REST 接口，复用现有 TaskService / ProcessService / SchedulerService。
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import os
 from dataclasses import asdict
@@ -48,6 +47,12 @@ from src.services.arbitrage_hot_service import (
     KeywordHotEntry,
     build_hot_leaderboard,
 )
+from src.services.arbitrage_keyword_expander import (
+    DEFAULT_EXPAND_COUNT,
+    DEFAULT_EXPAND_MAX_PRICE,
+    DEFAULT_EXPAND_MIN_PRICE,
+    expand_arbitrage_keywords,
+)
 from src.services.arbitrage_service import (
     ArbitrageConfig,
     DEFAULT_SAMPLING_COOLDOWN_MINUTES,
@@ -88,6 +93,7 @@ class SeedArbitrageRequest(BaseModel):
     max_pages: int = DEFAULT_SAMPLING_MAX_PAGES
     account_state_file: Optional[str] = None
     cron: Optional[str] = None
+    disable_cron: bool = False
     update: bool = False
 
 
@@ -114,9 +120,18 @@ class PromoteArbitrageRequest(BaseModel):
 
 class ImportHotCatalogRequest(BaseModel):
     categories: Optional[list[str]] = None
+    include_niche: bool = False
     account: Optional[str] = None
     max_pages: Optional[int] = None
     update: bool = False
+
+
+class ExpandKeywordsRequest(BaseModel):
+    direction: str
+    min_price: int = DEFAULT_EXPAND_MIN_PRICE
+    max_price: int = DEFAULT_EXPAND_MAX_PRICE
+    exclude_hints: str = ""
+    count: int = DEFAULT_EXPAND_COUNT
 
 
 class HotSettingsUpdateRequest(BaseModel):
@@ -531,13 +546,41 @@ def _pick_next_free_slot(
     return len(used_crons)
 
 
+@router.post("/expand-keywords", response_model=dict)
+async def expand_arbitrage_keywords_api(
+    payload: ExpandKeywordsRequest,
+    task_service: TaskService = Depends(get_task_service),
+):
+    """调用已配置的 AI 模型按方向批量生成精确单规格选品候选词（仅返回建议，不写库不抓取）。"""
+    db_path = _resolve_db_path(task_service)
+    tasks = await task_service.get_all_tasks()
+    existing_keywords = list_arbitrage_keywords(tasks=tasks, db_path=db_path)
+    try:
+        items = await expand_arbitrage_keywords(
+            payload.direction,
+            min_price=payload.min_price,
+            max_price=payload.max_price,
+            exclude_hints=payload.exclude_hints,
+            count=payload.count,
+            existing_keywords=existing_keywords,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "direction": payload.direction.strip(),
+        "items": [asdict(item) for item in items],
+        "total": len(items),
+    }
+
+
 @router.post("/seed", response_model=dict)
 async def seed_arbitrage_keywords(
     payload: SeedArbitrageRequest,
     task_service: TaskService = Depends(get_task_service),
     scheduler_service: SchedulerService = Depends(get_scheduler_service),
 ):
-    """批量幂等创建错峰 [行情采样] 任务，完成后自动重载调度器。"""
+    """批量幂等创建错峰或随机计划器 [行情采样] 任务，完成后自动重载调度器。"""
     deduped_keywords: list[str] = []
     seen_slugs: set[str] = set()
     for raw_kw in payload.keywords:
@@ -552,6 +595,18 @@ async def seed_arbitrage_keywords(
 
     if not deduped_keywords:
         raise HTTPException(status_code=400, detail="请至少输入一个有效的选品关键词。")
+
+    db_path = _resolve_db_path(task_service)
+    effective_account = (payload.account_state_file or "").strip() or None
+    if payload.disable_cron and effective_account is None:
+        hot_settings = load_hot_settings(db_path=db_path)
+        account_ref = hot_settings.sampling_account or DEFAULT_HOT_SAMPLING_ACCOUNT
+        with contextlib.suppress(ValueError):
+            effective_account = resolve_account_state_file(
+                account_ref,
+                state_dir=_resolve_state_dir(),
+                require_exists=True,
+            )
 
     existing_tasks = await task_service.get_all_tasks()
     used_sampling_crons = {
@@ -568,10 +623,14 @@ async def seed_arbitrage_keywords(
             planned_ops.append(("skip", existing, kw))
             continue
 
-        effective_cron = payload.cron or (existing.cron if existing is not None else None)
+        effective_cron = (
+            None
+            if payload.disable_cron
+            else (payload.cron or (existing.cron if existing is not None else None))
+        )
         slot = (
             _pick_next_free_slot(used_sampling_crons, build_staggered_sampling_cron)
-            if effective_cron is None
+            if (not payload.disable_cron and effective_cron is None)
             else 0
         )
         try:
@@ -579,8 +638,9 @@ async def seed_arbitrage_keywords(
                 kw,
                 slot_index=slot,
                 max_pages=payload.max_pages,
-                account_state_file=payload.account_state_file,
+                account_state_file=effective_account,
                 cron=effective_cron,
+                disable_cron=payload.disable_cron,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -619,10 +679,19 @@ async def seed_arbitrage_keywords(
 
     if created or updated:
         await _reload_scheduler_and_notify(task_service, scheduler_service)
+        if payload.disable_cron and hasattr(
+            scheduler_service, "ensure_today_hot_plan_scheduled"
+        ):
+            scheduler_service.ensure_today_hot_plan_scheduled()
 
+    mode_hint = (
+        "（已加入每日随机采样池，若今日已排期则明日 04:30 起自动随机采样）"
+        if payload.disable_cron
+        else ""
+    )
     return {
         "message": (
-            f"新增 {len(created)} 个，更新 {len(updated)} 个，跳过 {len(skipped)} 个选品采样任务。"
+            f"新增 {len(created)} 个，更新 {len(updated)} 个，跳过 {len(skipped)} 个选品采样任务{mode_hint}。"
         ),
         "created": created,
         "updated": updated,
@@ -922,16 +991,25 @@ async def import_digital_hot_catalog(
     task_service: TaskService = Depends(get_task_service),
     scheduler_service: SchedulerService = Depends(get_scheduler_service),
 ):
-    """一键幂等导入电子数码词库（默认固定绑定 account_1，无固定 Cron，由每日随机计划器调度）。"""
+    """一键幂等导入电子数码词库（默认核心 20 词，支持按子品类或 include_niche 导入次红海词库）。"""
     try:
-        catalog_pairs = get_catalog_keywords(payload.categories)
+        catalog_pairs = get_catalog_keywords(
+            payload.categories,
+            include_niche=payload.include_niche,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     db_path = _resolve_db_path(task_service)
     hot_settings = load_hot_settings(db_path=db_path)
-    account_ref = (payload.account or "").strip() or hot_settings.sampling_account or DEFAULT_HOT_SAMPLING_ACCOUNT
-    effective_max_pages = payload.max_pages if payload.max_pages is not None else hot_settings.max_pages
+    account_ref = (
+        (payload.account or "").strip()
+        or hot_settings.sampling_account
+        or DEFAULT_HOT_SAMPLING_ACCOUNT
+    )
+    effective_max_pages = (
+        payload.max_pages if payload.max_pages is not None else hot_settings.max_pages
+    )
 
     try:
         resolved_account_file = resolve_account_state_file(
@@ -1234,6 +1312,3 @@ async def get_hot_leaderboard(
             "cooldown_minutes": cooldown_minutes,
         },
     }
-
-
-

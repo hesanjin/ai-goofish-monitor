@@ -1,6 +1,8 @@
 """
-电子数码热销内置词库与账号解析（HOT-3）。
-默认起步 20 词（4 个子品类 × 5 词），导入时固定绑定 account_1，由每日随机计划器调度。
+电子数码热销内置词库与账号解析（HOT-3 + 次红海高散户扩展）。
+- 核心红海词库（core）：4 个子品类 × 5 词 = 20 词（默认导入范围，兼容每日 20 预算）
+- 次红海高散户词库（niche）：4 个子品类 × 5 词 = 20 词（吃灰数码 / 运动穿戴 / 桌面外设 / 副厂镜头）
+导入时固定绑定采样账号（默认 account_1），无固定 Cron，由每日随机计划器调度。
 """
 from __future__ import annotations
 
@@ -12,7 +14,7 @@ from src.services.price_history_service import normalize_keyword_slug
 DEFAULT_HOT_SAMPLING_ACCOUNT = "account_1"
 DEFAULT_SNIPE_ACCOUNT = "account_2"
 
-DIGITAL_HOT_CATALOG: dict[str, tuple[str, ...]] = {
+CORE_DIGITAL_CATALOG: dict[str, tuple[str, ...]] = {
     "手机": (
         "iphone se3 128g",
         "iphone 12 128g",
@@ -43,29 +45,89 @@ DIGITAL_HOT_CATALOG: dict[str, tuple[str, ...]] = {
     ),
 }
 
+NICHE_DIGITAL_CATALOG: dict[str, tuple[str, ...]] = {
+    "吃灰数码 / 电纸书": (
+        "kindle oasis 3 32g",
+        "文石 leaf3",
+        "掌阅 ocean3 plus",
+        "大疆 action 4",
+        "insta360 x3",
+    ),
+    "运动手表 / 穿戴": (
+        "佳明 255",
+        "佳明 265",
+        "高驰 pace 3",
+        "apple watch s9 45mm",
+        "apple watch ultra 2",
+    ),
+    "苹果 / 桌面外设": (
+        "apple pencil 2",
+        "ipad 妙控键盘 11寸",
+        "hhkb hybrid",
+        "罗技 mx master 3s",
+        "keychron q1",
+    ),
+    "副厂镜头 / 摄影配件": (
+        "适马 30 1.4 索尼",
+        "唯卓仕 85 1.8 索尼",
+        "腾龙 28-75 g2",
+        "神牛 v1 索尼",
+        "大疆 mic 2",
+    ),
+}
+
+DIGITAL_HOT_CATALOG: dict[str, tuple[str, ...]] = {
+    **CORE_DIGITAL_CATALOG,
+    **NICHE_DIGITAL_CATALOG,
+}
+
 
 def list_catalog_categories() -> list[dict[str, Any]]:
-    """返回内置电子数码词库的子品类结构列表。"""
-    return [
-        {
-            "category": category,
-            "keywords": list(keywords),
-            "count": len(keywords),
-        }
-        for category, keywords in DIGITAL_HOT_CATALOG.items()
-    ]
+    """返回内置电子数码词库的子品类结构列表（含 core / niche 分层标识）。"""
+    result: list[dict[str, Any]] = []
+    for category, keywords in CORE_DIGITAL_CATALOG.items():
+        result.append(
+            {
+                "category": category,
+                "tier": "core",
+                "keywords": list(keywords),
+                "count": len(keywords),
+            }
+        )
+    for category, keywords in NICHE_DIGITAL_CATALOG.items():
+        result.append(
+            {
+                "category": category,
+                "tier": "niche",
+                "keywords": list(keywords),
+                "count": len(keywords),
+            }
+        )
+    return result
 
 
 def get_catalog_keywords(
     categories: Optional[Iterable[str]] = None,
+    *,
+    include_niche: bool = False,
 ) -> list[tuple[str, str]]:
-    """按可选子品类过滤返回 [(category, keyword), ...]；传入未知子品类时抛 ValueError。"""
+    """按可选子品类过滤返回 [(category, keyword), ...]；传入未知子品类时抛 ValueError。
+
+    - 未显式指定 categories 时，默认返回 core 核心词库（20 词）；
+    - 传入 include_niche=True 时返回 core + niche 全部词库（40 词）；
+    - 显式指定 categories 时支持任意 core / niche 子品类组合。
+    """
+    default_selected = (
+        list(DIGITAL_HOT_CATALOG.keys())
+        if include_niche
+        else list(CORE_DIGITAL_CATALOG.keys())
+    )
     if categories is None:
-        selected = list(DIGITAL_HOT_CATALOG.keys())
+        selected = default_selected
     else:
         raw_list = [str(c or "").strip() for c in categories if str(c or "").strip()]
         if not raw_list:
-            selected = list(DIGITAL_HOT_CATALOG.keys())
+            selected = default_selected
         else:
             unknown = [c for c in raw_list if c not in DIGITAL_HOT_CATALOG]
             if unknown:

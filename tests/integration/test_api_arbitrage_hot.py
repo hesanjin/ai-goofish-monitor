@@ -1,5 +1,5 @@
 """
-电子数码热销/增长榜 API 集成测试（HOT-3 / HOT-4 / HOT-5，全程 0 闲鱼网络请求）。
+电子数码热销/增长榜 API 集成测试（HOT-3 / HOT-4 / HOT-5 + 次红海词库 & AI 拓词，全程 0 闲鱼网络请求）。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from src.api import dependencies as deps
 from src.api.routes import arbitrage
 from src.failure_guard import FailureGuard
 from src.infrastructure.persistence.sqlite_task_repository import SqliteTaskRepository
+from src.services.arbitrage_keyword_expander import ExpandedKeywordItem
 from src.services.task_service import TaskService
 from tests.conftest import FakeProcessService, FakeSchedulerService
 
@@ -73,7 +74,7 @@ def test_hot_import_catalog_idempotent_account_validation_and_no_fixed_cron(hot_
     assert bad_cat.status_code == 400
     assert "未知子品类" in bad_cat.json()["detail"]
 
-    # 3. 首次全量导入（20 词，默认绑定 account_1，无固定 cron）
+    # 3. 首次默认导入（核心 20 词，默认绑定 account_1，无固定 cron）
     resp = client.post("/api/arbitrage/hot/import", json={})
     assert resp.status_code == 200
     data = resp.json()
@@ -109,6 +110,15 @@ def test_hot_import_catalog_idempotent_account_validation_and_no_fixed_cron(hot_
         assert task["cron"] is None
         assert task["account_strategy"] == "fixed"
 
+    # 6. 导入次红海子品类（5 词）
+    resp_niche = client.post(
+        "/api/arbitrage/hot/import",
+        json={"categories": ["运动手表 / 穿戴"]},
+    )
+    assert resp_niche.status_code == 200
+    assert resp_niche.json()["total_selected"] == 5
+    assert len(resp_niche.json()["created"]) == 5
+
 
 def test_hot_settings_and_plan_endpoints(hot_context):
     client = hot_context["client"]
@@ -123,7 +133,7 @@ def test_hot_settings_and_plan_endpoints(hot_context):
     assert body["settings"]["min_gap_minutes"] == 12
     assert body["settings"]["rest_days_per_week"] == 1
     assert body["settings"]["sampling_account"] == "account_1"
-    assert len(body["categories"]) == 4
+    assert len(body["categories"]) == 8
 
     # 2. 更新非法设置（不存在账号 / 窗口过短）-> 400
     bad_acc = client.put(
@@ -187,7 +197,7 @@ def test_hot_leaderboard_empty_accumulating_ranked_and_category_filter(hot_conte
     assert empty_data["eligible_count"] == 0
     assert empty_data["accumulating_count"] == 0
     assert empty_data["default_snipe_account"] == "account_2"
-    assert len(empty_data["categories"]) == 4
+    assert len(empty_data["categories"]) == 8
 
     # 2. 导入「手机」和「游戏机」共 10 词，尚无快照 -> 全部处于积累中
     imp = client.post(
@@ -306,4 +316,46 @@ def test_delete_keyword_cancels_pending_hot_plan_slot(hot_context):
     assert "移除" in (by_kw[target_kw]["note"] or "")
 
 
+def test_expand_keywords_endpoint_and_seed_with_disable_cron(hot_context, monkeypatch):
+    client = hot_context["client"]
 
+    # 先以 disable_cron=True 导入一个词，验证自动复用 hot_settings.sampling_account 且无固定 Cron
+    seed_res = client.post(
+        "/api/arbitrage/seed",
+        json={"keywords": ["佳明 255"], "disable_cron": True},
+    )
+    assert seed_res.status_code == 200
+    created_task = seed_res.json()["created"][0]
+    assert created_task["cron"] is None
+    assert created_task["account_state_file"].endswith("account_1.json")
+
+    async def fake_expand(direction, **kwargs):
+        existing = set(kwargs.get("existing_keywords") or [])
+        return [
+            ExpandedKeywordItem(
+                keyword="佳明 255",
+                category="运动手表",
+                reason="跑者吃灰多",
+                estimated_price_range="¥1300~1600",
+                already_exists="佳明 255" in existing,
+            ),
+            ExpandedKeywordItem(
+                keyword="文石 leaf3",
+                category="电纸书",
+                reason="标准品易验货",
+                estimated_price_range="¥950~1200",
+                already_exists="文石 leaf3" in existing,
+            ),
+        ]
+
+    monkeypatch.setattr(arbitrage, "expand_arbitrage_keywords", fake_expand)
+
+    resp = client.post(
+        "/api/arbitrage/expand-keywords",
+        json={"direction": "容易吃灰的数码标品", "min_price": 500, "max_price": 2000, "count": 6},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 2
+    assert body["items"][0]["already_exists"] is True
+    assert body["items"][1]["already_exists"] is False
