@@ -58,6 +58,11 @@ from src.services.price_history_service import (
     load_price_snapshots,
     record_market_snapshots,
 )
+from src.scraper_risk_guard import (
+    compute_effective_item_limit,
+    is_risk_control_reason,
+    should_pause_immediately,
+)
 from src.services.result_storage_service import load_processed_link_keys
 from src.services.seller_profile_cache import SellerProfileCache
 from src.services.search_pagination import (
@@ -191,21 +196,26 @@ def _format_failure_reason(reason: str, limit: int = 500) -> str:
 
 
 async def _notify_task_failure(
-    task_config: dict, reason: str, *, cookie_path: Optional[str]
+    task_config: dict,
+    reason: str,
+    *,
+    cookie_path: Optional[str],
+    is_risk_control: bool = False,
 ) -> None:
     task_name = task_config.get("task_name", "未命名任务")
     keyword = task_config.get("keyword", "")
     formatted_reason = _format_failure_reason(reason)
 
     # 风控 / 确定性配置错误：首次失败即熔断，不等累计 3 次。
-    pause_immediately = should_pause_immediately(formatted_reason)
+    risk_flag = is_risk_control or is_risk_control_reason(formatted_reason)
+    pause_immediately = should_pause_immediately(formatted_reason, is_risk_control=risk_flag)
 
     guard_result = FAILURE_GUARD.record_failure(
         task_name,
         formatted_reason,
         cookie_path=cookie_path,
         min_failures_to_pause=1 if pause_immediately else None,
-        is_risk_control=pause_immediately,
+        is_risk_control=risk_flag,
     )
 
     if not guard_result.get("should_notify"):
@@ -632,6 +642,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     根据单个任务配置，异步爬取闲鱼商品数据，并对每个新发现的商品进行实时的、独立的AI分析和通知。
     """
     keyword = task_config["keyword"]
+    # AI 模式每轮深度分析的新商品上限（默认 12），防止首轮空去重库 + 多页把账号撞出风控。
+    # 用独立变量，不改 debug_limit：debug_limit 还控制结尾的 input() 暂停。
+    effective_item_limit = compute_effective_item_limit(task_config, debug_limit=debug_limit)
     max_pages = task_config.get("max_pages", 1)
     personal_only = task_config.get("personal_only", False)
     min_price = task_config.get("min_price")
@@ -1154,7 +1167,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     for i, item_data in enumerate(basic_items, 1):
                         if effective_item_limit > 0 and processed_item_count >= effective_item_limit:
                             log_time(
-                                f"已达到单轮上限 ({effective_item_limit})，停止获取新商品。"
+                                f"[防风控] 本轮新商品深度分析已达安全上限 ({effective_item_limit})，温和收尾，其余留待下轮消化。"
                             )
                             stop_scraping = True
                             break
@@ -1385,6 +1398,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         return processed_item_count
 
     processed_item_count = 0
+    last_error_is_risk_control = False
     attempt_limit = max(
         rotation_settings["account_retry_limit"],
         rotation_settings["proxy_retry_limit"],
@@ -1481,6 +1495,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             break
         except RiskControlError as e:
             last_error = str(e)
+            last_error_is_risk_control = True
             print(f"检测到风控或验证触发: {e}")
             # 风控验证通常不是简单轮换能解决的，避免无意义重试。
             break
@@ -1491,7 +1506,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print("将尝试轮换账号/IP 后重试...")
 
     if last_error:
-        await _notify_task_failure(task_config, last_error, cookie_path=last_state_path)
+        await _notify_task_failure(
+            task_config,
+            last_error,
+            cookie_path=last_state_path,
+            is_risk_control=last_error_is_risk_control,
+        )
 
     # 清理任务图片目录
     cleanup_task_images(task_config.get("task_name", "default"))

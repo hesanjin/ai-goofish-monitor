@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
+  Sparkles,
   Target,
   Trash2,
   TrendingDown,
@@ -41,6 +42,7 @@ import {
 } from '@/api/arbitrage'
 import { listAccounts, type AccountItem } from '@/api/accounts'
 import { useWebSocket } from '@/composables/useWebSocket'
+import AiKeywordExpandDialog from '@/components/arbitrage/AiKeywordExpandDialog.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -128,6 +130,9 @@ const isPromoting = ref(false)
 const isDeleting = ref(false)
 const isImportingHot = ref(false)
 const isSavingHotSettings = ref(false)
+
+// AI 拓词弹窗
+const isExpandDialogOpen = ref(false)
 
 // 添加选品词弹窗
 const isSeedDialogOpen = ref(false)
@@ -910,6 +915,10 @@ onUnmounted(() => {
             :class="{ 'animate-spin': isLoading || isHotLoading }"
           />
           刷新行情
+        </Button>
+        <Button variant="outline" @click="isExpandDialogOpen = true">
+          <Sparkles class="mr-2 h-4 w-4 text-amber-500" />
+          AI 拓词
         </Button>
         <Button variant="outline" @click="openHotSettingsDialog">
           <Settings class="mr-2 h-4 w-4" />
@@ -2203,5 +2212,6 @@ onUnmounted(() => {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <AiKeywordExpandDialog v-model:open="isExpandDialogOpen" @imported="refreshAll()" />
   </div>
 </template>
