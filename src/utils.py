@@ -58,10 +58,30 @@ async def safe_get(data, *keys, default="暂无"):
     return data
 
 
+def _read_slow_factor() -> float:
+    raw = (os.getenv("SLOW_MODE_FACTOR") or "").strip()
+    try:
+        value = float(raw) if raw else 1.0
+    except ValueError:
+        print(f"警告: SLOW_MODE_FACTOR={raw!r} 不是数字,按 1 处理")
+        value = 1.0
+    return value if value >= 1 else 1.0
+
+
+_SLOW_FACTOR = _read_slow_factor()
+
+
 async def random_sleep(min_seconds: float, max_seconds: float):
-    """异步等待一个在指定范围内的随机时间。"""
-    delay = random.uniform(min_seconds, max_seconds)
-    print(f"   [延迟] 等待 {delay:.2f} 秒... (范围: {min_seconds}-{max_seconds}s)")
+    """异步等待一个在指定范围内的随机时间。
+
+    所有页面间的等待都经过这里。SLOW_MODE_FACTOR 用于整体放慢访问节奏
+    (服务器长期挂机时宁可慢,也不要请求过密)。
+    """
+    delay = random.uniform(min_seconds, max_seconds) * _SLOW_FACTOR
+    if _SLOW_FACTOR != 1:
+        print(f"   [延迟] 等待 {delay:.2f} 秒... (范围: {min_seconds}-{max_seconds}s, 放慢 x{_SLOW_FACTOR:g})")
+    else:
+        print(f"   [延迟] 等待 {delay:.2f} 秒... (范围: {min_seconds}-{max_seconds}s)")
     await asyncio.sleep(delay)
 
 
