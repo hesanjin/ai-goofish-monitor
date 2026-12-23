@@ -831,6 +831,27 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 );
             """)
 
+            # 2026-12-18: 按快照 env 补全 navigator 各项，避免 UA/platform/userAgentData 互相打架
+            _snap_env = (snapshot_data or {}).get("env") if isinstance(snapshot_data, dict) else None
+            if isinstance(_snap_env, dict) and _snap_env.get("navigator"):
+                _nav = _snap_env["navigator"]
+                _nav_json = json.dumps({
+                    "platform": _nav.get("platform"),
+                    "languages": _nav.get("languages"),
+                    "hardwareConcurrency": _nav.get("hardwareConcurrency"),
+                    "deviceMemory": _nav.get("deviceMemory"),
+                    "userAgentData": _nav.get("userAgentData"),
+                }, ensure_ascii=False)
+                await context.add_init_script(
+                    "(() => { const s = " + _nav_json + ";"
+                    " try { if (s.platform) Object.defineProperty(navigator, 'platform', {get: () => s.platform}); } catch(e) {}"
+                    " try { if (s.languages) Object.defineProperty(navigator, 'languages', {get: () => s.languages}); } catch(e) {}"
+                    " try { if (s.hardwareConcurrency) Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => s.hardwareConcurrency}); } catch(e) {}"
+                    " try { if (s.deviceMemory) Object.defineProperty(navigator, 'deviceMemory', {get: () => s.deviceMemory}); } catch(e) {}"
+                    " try { if (s.userAgentData) Object.defineProperty(navigator, 'userAgentData', {get: () => s.userAgentData}); } catch(e) {}"
+                    " })();"
+                )
+
             page = await context.new_page()
 
             try:
