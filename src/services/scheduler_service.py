@@ -2,6 +2,7 @@
 调度服务
 负责管理定时任务的调度
 """
+import os
 from datetime import datetime
 from typing import Callable, List, Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -77,9 +78,23 @@ class SchedulerService:
         for task in tasks:
             if task.enabled and task.cron:
                 try:
+                    # 随机延迟范围：环境变量 SCHEDULE_JITTER_SEC（秒），默认 4 小时（上游行为）。
+                    # 设小一点（如 3600）可以让任务更集中在设定的小时附近，更像"某个时段来看一眼"。
+                    try:
+                        default_jitter = int(os.getenv("SCHEDULE_JITTER_SEC") or 14400)
+                        if default_jitter <= 0:
+                            default_jitter = 14400
+                    except ValueError:
+                        default_jitter = 14400
+                    task_jitter = getattr(task, "jitter_sec", None)
+                    try:
+                        jitter = int(task_jitter) if task_jitter not in (None, "", 0) else default_jitter
+                    except (TypeError, ValueError):
+                        jitter = default_jitter
                     trigger = build_cron_trigger(
                         task.cron,
                         timezone=self.scheduler.timezone,
+                        jitter=jitter,
                     )
                     self.scheduler.add_job(
                         self._run_task,

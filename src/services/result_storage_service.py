@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from datetime import datetime
 
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
@@ -196,13 +197,25 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
 
 
 def load_processed_link_keys(keyword: str) -> set[str]:
+    """已处理商品的链接键集合。
+
+    DEDUP_SCOPE=global 时读取全部结果集（跨任务/跨关键词共享），
+    这样更换搜索关键词后，已采集过的商品不会被视为新商品而重复打开详情页。
+    默认仍按当前关键词的结果集过滤（上游行为）。
+    """
     bootstrap_sqlite_storage()
-    filename = build_result_filename(keyword)
+    scope = (os.getenv("DEDUP_SCOPE") or "").strip().lower()
     with sqlite_connection() as conn:
-        rows = conn.execute(
-            "SELECT link_unique_key FROM result_items WHERE result_filename = ?",
-            (filename,),
-        ).fetchall()
+        if scope == "global":
+            rows = conn.execute(
+                "SELECT link_unique_key FROM result_items"
+            ).fetchall()
+        else:
+            filename = build_result_filename(keyword)
+            rows = conn.execute(
+                "SELECT link_unique_key FROM result_items WHERE result_filename = ?",
+                (filename,),
+            ).fetchall()
     return {str(row["link_unique_key"]) for row in rows if row["link_unique_key"]}
 
 

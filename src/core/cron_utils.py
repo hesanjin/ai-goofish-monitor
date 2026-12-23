@@ -39,6 +39,7 @@ def build_cron_trigger(
     expression: str,
     *,
     timezone=None,
+    jitter: int | None = None,
 ) -> CronTrigger:
     normalized = normalize_cron_expression(expression)
     if normalized is None:
@@ -47,11 +48,14 @@ def build_cron_trigger(
     parts = normalized.split()
     try:
         if len(parts) == 5:
-            return CronTrigger.from_crontab(normalized, timezone=timezone)
+            trigger = CronTrigger.from_crontab(normalized, timezone=timezone)
+            trigger.jitter = jitter
+            return trigger
 
         if len(parts) == 6:
             second, minute, hour, day, month, day_of_week = parts
             return CronTrigger(
+                jitter=jitter,
                 second=second,
                 minute=minute,
                 hour=hour,

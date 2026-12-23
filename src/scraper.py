@@ -4,6 +4,7 @@ import os
 import random
 import re
 import tempfile
+import time
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlencode
@@ -343,6 +344,93 @@ def _clean_kwargs(options: dict) -> dict:
     return {k: v for k, v in options.items() if v is not None}
 
 
+def _persistent_profile_dir() -> Optional[str]:
+    """固定浏览器身份的配置目录；未配置时为 None，保持原来的临时身份方式。"""
+    return (os.getenv("BROWSER_PROFILE_DIR") or "").strip() or None
+
+
+def _state_file_cookies(state_file: str, storage_state_arg) -> list:
+    """取出登录状态里的 cookie 列表；取不到时返回空列表。"""
+    cookies = None
+    if isinstance(storage_state_arg, dict):
+        cookies = storage_state_arg.get("cookies")
+    else:
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cookies = loaded.get("cookies")
+        except Exception as e:
+            print(f"警告：读取登录状态中的 cookie 失败: {e}")
+    return list(cookies or [])
+
+
+def _is_session_cookie(cookie: dict) -> bool:
+    expires = cookie.get("expires")
+    return not expires or float(expires) < 0
+
+
+async def _launch_persistent_identity(
+    pw, launch_kwargs: dict, context_kwargs: dict, state_file: str, storage_state_arg
+):
+    """用固定配置目录启动浏览器，让设备标识和 localStorage 在多次运行之间保持不变。
+
+    登录用的会话 cookie 在浏览器关闭后不会保留，所以每次运行都从状态文件补齐；
+    带有效期的 cookie 只在首次运行或状态文件更新时写入，之后交给浏览器自己维护。
+    启动失败时直接报错终止本次运行，不退回临时身份。
+    """
+    profile_dir = _persistent_profile_dir()
+    os.makedirs(profile_dir, exist_ok=True)
+    seeded_flag = os.path.join(profile_dir, ".state-seeded")
+    try:
+        reseed = os.path.getmtime(state_file) > os.path.getmtime(seeded_flag)
+    except OSError:
+        reseed = True
+
+    launch_keys = ("headless", "args", "channel", "proxy")
+    persistent_kwargs = {
+        key: launch_kwargs[key] for key in launch_keys if launch_kwargs.get(key) is not None
+    }
+    context = await pw.chromium.launch_persistent_context(
+        profile_dir, **persistent_kwargs, **context_kwargs
+    )
+
+    cookies = _state_file_cookies(state_file, storage_state_arg)
+    now = time.time()
+    pending = []
+    skipped = 0
+    for cookie in cookies:
+        expires = cookie.get("expires")
+        if expires and 0 < float(expires) <= now:
+            skipped += 1
+            continue
+        if not reseed and not _is_session_cookie(cookie):
+            continue
+        if not cookie.get("url") and not cookie.get("domain"):
+            skipped += 1
+            continue
+        item = dict(cookie)
+        if not item.get("url"):
+            item.setdefault("path", "/")
+        pending.append(item)
+
+    added = 0
+    for item in pending:
+        try:
+            await context.add_cookies([item])
+            added += 1
+        except Exception as e:
+            skipped += 1
+            print(f"警告：写入 cookie {item.get('name')} 失败: {e}")
+
+    if reseed:
+        with open(seeded_flag, "w", encoding="utf-8") as f:
+            f.write(str(now))
+    mode = "写入全部登录 cookie" if reseed else "补齐会话 cookie"
+    print(f"使用固定浏览器身份: {profile_dir}（{mode}，成功 {added}，跳过 {skipped}）")
+    return context
+
+
 def _looks_like_mobile(ua: str) -> Optional[bool]:
     if not ua:
         return None
@@ -659,8 +747,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
             launch_kwargs["channel"] = _resolve_browser_channel()
 
-            browser = await p.chromium.launch(**launch_kwargs)
-
+            browser = None
+            context = None
             context_kwargs = _default_context_options()
             storage_state_arg = state_file
             analysis_dispatcher: Optional[ItemAnalysisDispatcher] = None
@@ -680,10 +768,21 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 else:
                     storage_state_arg = snapshot_data
 
+            fixed_ua = (os.getenv("BROWSER_UA") or "").strip()
+            if fixed_ua:
+                context_kwargs["user_agent"] = fixed_ua
+                # 默认值是移动端模拟;固定的 UA 是桌面浏览器,必须显式改掉
+                context_kwargs["is_mobile"] = bool(_looks_like_mobile(fixed_ua))
             context_kwargs = _clean_kwargs(context_kwargs)
-            context = await browser.new_context(
-                storage_state=storage_state_arg, **context_kwargs
-            )
+            if _persistent_profile_dir():
+                context = await _launch_persistent_identity(
+                    p, launch_kwargs, context_kwargs, state_file, storage_state_arg
+                )
+            else:
+                browser = await p.chromium.launch(**launch_kwargs)
+                context = await browser.new_context(
+                    storage_state=storage_state_arg, **context_kwargs
+                )
             seller_profile_cache = SellerProfileCache(
                 ttl_seconds=_get_seller_profile_cache_ttl(task_config)
             )
@@ -1280,7 +1379,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 await asyncio.sleep(5)
                 if debug_limit:
                     input("按回车键关闭浏览器...")
-                await browser.close()
+                if browser is not None:
+                    await browser.close()
+                elif context is not None:
+                    await context.close()
 
         return processed_item_count
 
