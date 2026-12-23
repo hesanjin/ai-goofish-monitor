@@ -197,20 +197,15 @@ async def _notify_task_failure(
     keyword = task_config.get("keyword", "")
     formatted_reason = _format_failure_reason(reason)
 
-    # Some failures are deterministic misconfiguration and should pause/notify immediately.
-    pause_immediately = any(
-        marker in formatted_reason
-        for marker in (
-            "未找到可用的代理地址",
-            "未找到可用的登录状态文件",
-        )
-    )
+    # 风控 / 确定性配置错误：首次失败即熔断，不等累计 3 次。
+    pause_immediately = should_pause_immediately(formatted_reason)
 
     guard_result = FAILURE_GUARD.record_failure(
         task_name,
         formatted_reason,
         cookie_path=cookie_path,
         min_failures_to_pause=1 if pause_immediately else None,
+        is_risk_control=pause_immediately,
     )
 
     if not guard_result.get("should_notify"):
@@ -1157,9 +1152,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
                     total_items_on_page = len(basic_items)
                     for i, item_data in enumerate(basic_items, 1):
-                        if debug_limit > 0 and processed_item_count >= debug_limit:
+                        if effective_item_limit > 0 and processed_item_count >= effective_item_limit:
                             log_time(
-                                f"已达到调试上限 ({debug_limit})，停止获取新商品。"
+                                f"已达到单轮上限 ({effective_item_limit})，停止获取新商品。"
                             )
                             stop_scraping = True
                             break
@@ -1335,6 +1330,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                         "----------------------------------------------------"
                                     )
 
+                        except RiskControlError:
+                            # 风控必须穿透到外层终止任务，否则被下面的 except Exception 吞掉后继续撞下一个商品
+                            raise
                         except PlaywrightTimeoutError:
                             print(f"   错误: 访问商品详情页或等待API响应超时。")
                         except Exception as e:
