@@ -19,3 +19,5 @@ data/
 tools/
 .runtime/
 dist-release/
+
+risk-guard.state
