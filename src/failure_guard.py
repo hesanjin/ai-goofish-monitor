@@ -1,8 +1,8 @@
-"""Task-level failure circuit breaker.
+"""Task-level and account-level failure circuit breaker.
 
 目标:
 - 当登录态失效/风控导致任务持续失败时，避免无限重试、避免高频请求。
-- 失败达到阈值后暂停任务一段时间。
+- 普通失败达到阈值后暂停任务一段时间；风控失败 1 次即熔断，并联动同账号下全部任务。
 - 暂停期间最多每天通知一次，直到用户更新 cookies / 登录态文件后自动恢复。
 
 说明:
@@ -30,6 +30,20 @@ except Exception:  # pragma: no cover
 
     def _load_tz(name: str):
         return None
+
+
+ACCOUNT_GUARD_KEY_PREFIX = "account:"
+
+
+def account_guard_key(cookie_path: Optional[str]) -> Optional[str]:
+    """将账号登录态路径规范化为账号级熔断键（例如 account:account_1.json）。"""
+    cleaned = str(cookie_path or "").strip()
+    if not cleaned:
+        return None
+    basename = os.path.basename(cleaned).strip().lower()
+    if not basename:
+        return None
+    return f"{ACCOUNT_GUARD_KEY_PREFIX}{basename}"
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -217,21 +231,15 @@ class FailureGuard:
 
         self._update_task(task_key, _reset)
 
-    def should_skip_start(
+    def _evaluate_entry(
         self,
-        task_key: str,
+        key: str,
+        entry: dict,
         *,
-        cookie_path: Optional[str] = None,
-        now: Optional[datetime] = None,
+        cookie_path: Optional[str],
+        current: datetime,
+        today: str,
     ) -> SkipDecision:
-        current = _now(self.tz_name, now=now)
-        today = _today_str(self.tz_name, now=current)
-
-        data = self._load()
-        entry = (data.get("tasks") or {}).get(task_key) or {}
-        if not isinstance(entry, dict):
-            entry = {}
-
         paused_until = _str_to_dt(entry.get("paused_until"))
         consecutive = _as_int(entry.get("consecutive_failures"), 0)
         last_reason = (entry.get("last_failure_reason") or "").strip() or "未知错误"
@@ -251,7 +259,7 @@ class FailureGuard:
             and _cookie_changed(cookie_path, previous_cookie_mtime)
         ):
             # cookies / 登录态更新 => 自动恢复
-            self.record_success(task_key, now=current)
+            self.record_success(key, now=current)
             return SkipDecision(
                 skip=False,
                 should_notify=False,
@@ -270,7 +278,7 @@ class FailureGuard:
                     e["last_notified_date"] = today
                     return e
 
-                self._update_task(task_key, _touch)
+                self._update_task(key, _touch)
 
             return SkipDecision(
                 skip=True,
@@ -288,21 +296,65 @@ class FailureGuard:
             consecutive_failures=consecutive,
         )
 
-    def record_failure(
+    def should_skip_start(
         self,
         task_key: str,
-        reason: str,
         *,
         cookie_path: Optional[str] = None,
-        min_failures_to_pause: Optional[int] = None,
         now: Optional[datetime] = None,
-    ) -> dict:
+    ) -> SkipDecision:
         current = _now(self.tz_name, now=now)
         today = _today_str(self.tz_name, now=current)
-        cookie_mtime = _get_mtime(cookie_path)
 
-        effective_threshold = max(1, int(min_failures_to_pause or self.threshold))
+        data = self._load()
+        tasks_map = data.get("tasks") or {}
 
+        task_entry = tasks_map.get(task_key) or {}
+        if not isinstance(task_entry, dict):
+            task_entry = {}
+        task_decision = self._evaluate_entry(
+            task_key,
+            task_entry,
+            cookie_path=cookie_path,
+            current=current,
+            today=today,
+        )
+
+        acc_key = account_guard_key(cookie_path)
+        acc_decision: Optional[SkipDecision] = None
+        if acc_key:
+            acc_entry = tasks_map.get(acc_key) or {}
+            if not isinstance(acc_entry, dict):
+                acc_entry = {}
+            acc_decision = self._evaluate_entry(
+                acc_key,
+                acc_entry,
+                cookie_path=cookie_path,
+                current=current,
+                today=today,
+            )
+
+        if task_decision.skip:
+            return task_decision
+        if acc_decision is not None and acc_decision.skip:
+            return acc_decision
+        if task_decision.reason == "cookie_updated":
+            return task_decision
+        if acc_decision is not None and acc_decision.reason == "cookie_updated":
+            return acc_decision
+        return task_decision
+
+    def _record_failure_for_key(
+        self,
+        key: str,
+        reason: str,
+        *,
+        cookie_path: Optional[str],
+        effective_threshold: int,
+        current: datetime,
+        today: str,
+        cookie_mtime: Optional[float],
+    ) -> dict:
         result = {
             "should_notify": False,
             "opened_circuit": False,
@@ -353,5 +405,51 @@ class FailureGuard:
             result["consecutive_failures"] = consecutive
             return entry
 
-        self._update_task(task_key, _apply)
+        self._update_task(key, _apply)
+        return result
+
+    def record_failure(
+        self,
+        task_key: str,
+        reason: str,
+        *,
+        cookie_path: Optional[str] = None,
+        min_failures_to_pause: Optional[int] = None,
+        is_risk_control: bool = False,
+        now: Optional[datetime] = None,
+    ) -> dict:
+        current = _now(self.tz_name, now=now)
+        today = _today_str(self.tz_name, now=current)
+        cookie_mtime = _get_mtime(cookie_path)
+
+        effective_threshold = (
+            1
+            if is_risk_control
+            else max(1, int(min_failures_to_pause or self.threshold))
+        )
+
+        result = self._record_failure_for_key(
+            task_key,
+            reason,
+            cookie_path=cookie_path,
+            effective_threshold=effective_threshold,
+            current=current,
+            today=today,
+            cookie_mtime=cookie_mtime,
+        )
+
+        # 风控错误同步触发同账号级 1 次熔断，防止同号下其他任务继续撞风控
+        if is_risk_control:
+            acc_key = account_guard_key(cookie_path)
+            if acc_key:
+                self._record_failure_for_key(
+                    acc_key,
+                    f"同账号触发风控（来源任务：{task_key}）：{reason}",
+                    cookie_path=cookie_path,
+                    effective_threshold=1,
+                    current=current,
+                    today=today,
+                    cookie_mtime=cookie_mtime,
+                )
+
         return result
