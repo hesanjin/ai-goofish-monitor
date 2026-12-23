@@ -123,3 +123,18 @@ def test_generate_request_requires_state_file_for_fixed_account_strategy():
         return
 
     raise AssertionError("固定账号模式应要求 account_state_file")
+
+
+def test_partial_update_is_running_does_not_leak_account_fields():
+    """TaskUpdate(is_running=True) 只能带 is_running，不能凭空重置 account 字段。"""
+    update = TaskUpdate(is_running=True)
+    data = update.model_dump(exclude_unset=True)
+    assert data == {"is_running": True}
+    assert "account_strategy" not in data
+    assert "account_state_file" not in data
+
+
+def test_task_update_account_fields_still_normalized_when_present():
+    update = TaskUpdate(account_state_file="state/33.json")
+    assert update.account_strategy == "fixed"
+    assert update.account_state_file == "state/33.json"

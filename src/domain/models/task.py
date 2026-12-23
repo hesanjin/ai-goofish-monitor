@@ -68,11 +68,15 @@ def _normalize_payload_keywords(payload: Any) -> Any:
     if payload is None or not isinstance(payload, dict):
         return payload
     values = dict(payload)
-    values["account_state_file"] = clean_account_state_file(values.get("account_state_file"))
-    values["account_strategy"] = normalize_account_strategy(
-        values.get("account_strategy"),
-        values.get("account_state_file"),
-    )
+    # 只在请求确实带了账号字段时才归一化：TaskUpdate(is_running=True) 这类局部更新
+    # 不能凭空带出 account_state_file=None / account_strategy='auto'，否则会把已固定的账号冲掉。
+    if "account_state_file" in values or "account_strategy" in values:
+        if "account_state_file" in values:
+            values["account_state_file"] = clean_account_state_file(values.get("account_state_file"))
+        values["account_strategy"] = normalize_account_strategy(
+            values.get("account_strategy"),
+            values.get("account_state_file"),
+        )
     if "keyword_rules" in values:
         values["keyword_rules"] = _normalize_keyword_values(values.get("keyword_rules"))
     elif "keyword_rule_groups" in values:
