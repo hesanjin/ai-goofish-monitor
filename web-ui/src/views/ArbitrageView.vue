@@ -43,6 +43,7 @@ import {
 import { listAccounts, type AccountItem } from '@/api/accounts'
 import { useWebSocket } from '@/composables/useWebSocket'
 import AiKeywordExpandDialog from '@/components/arbitrage/AiKeywordExpandDialog.vue'
+import RejectedReasonSummary from '@/components/arbitrage/RejectedReasonSummary.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -140,6 +141,7 @@ const seedKeywordsText = ref('')
 const seedMaxPages = ref<number | string>(2)
 const seedAccount = ref<string>(AUTO_ACCOUNT_VALUE)
 const seedUpdateExisting = ref(false)
+const seedDisableCron = ref(true)
 
 // 诊断明细弹窗（双 Tab）
 const isDetailDialogOpen = ref(false)
@@ -318,6 +320,7 @@ async function openSeedDialog() {
   seedKeywordsText.value = ''
   seedMaxPages.value = 2
   seedUpdateExisting.value = false
+  seedDisableCron.value = true
   seedAccount.value = getDefaultAccountSelection()
   isSeedDialogOpen.value = true
 }
@@ -357,6 +360,7 @@ async function handleSeedSubmit() {
       keywords,
       max_pages: pages,
       account_state_file: seedAccount.value === AUTO_ACCOUNT_VALUE ? null : seedAccount.value,
+      disable_cron: seedDisableCron.value,
       update: seedUpdateExisting.value,
     })
     toast({ title: result.message })
@@ -1718,6 +1722,16 @@ onUnmounted(() => {
               若同名采样任务已存在，则覆盖更新页数与账号绑定
             </Label>
           </div>
+          <div class="flex items-center space-x-2">
+            <Checkbox
+              id="seed-disable-cron"
+              :model-value="seedDisableCron"
+              @update:model-value="(val) => (seedDisableCron = val === true)"
+            />
+            <Label for="seed-disable-cron" class="cursor-pointer text-xs text-slate-600">
+              加入每日随机计划器（推荐，无固定 Cron，统一错峰调度防风控）
+            </Label>
+          </div>
         </div>
         <DialogFooter>
           <Button variant="outline" :disabled="isSeeding" @click="isSeedDialogOpen = false">
@@ -1843,6 +1857,7 @@ onUnmounted(() => {
             </TabsContent>
 
             <TabsContent value="rejected" class="mt-3">
+              <RejectedReasonSummary :items="detailData.rejected_items" />
               <div
                 v-if="detailData.rejected_items.length === 0"
                 class="rounded-lg border py-8 text-center text-sm text-slate-500"
