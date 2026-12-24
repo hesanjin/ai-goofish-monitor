@@ -70,9 +70,11 @@ save_state() {
         echo "kind=$kind"
         echo "announce_ok=$announce_ok"
         echo "empty_streak=$empty_streak"
-        for f in "${!BASELINE[@]}"; do
-            [ -n "${BASELINE[$f]:-}" ] && echo "BASELINE_LINE $f ${BASELINE[$f]}"
-        done
+        if [ "${#BASELINE[@]}" -gt 0 ]; then
+            for f in "${!BASELINE[@]}"; do
+                [ -n "${BASELINE[$f]:-}" ] && echo "BASELINE_LINE $f ${BASELINE[$f]}"
+            done
+        fi
     } > "$STATE"
 }
 
@@ -83,13 +85,18 @@ declare -A BASELINE=()
 if [ -f "$STATE" ]; then
     while IFS= read -r line; do
         if [[ "$line" == "BASELINE_LINE "* ]]; then
-            read -r _ p n <<< "$line"
-            BASELINE["$p"]=$n
+            # 从最后一个空格切分，兼容包含空格的日志路径及既有 state 文件格式
+            rest="${line#BASELINE_LINE }"
+            n="${rest##* }"
+            p="${rest% *}"
+            if [ -n "$p" ] && [[ "$n" =~ ^[0-9]+$ ]]; then
+                BASELINE["$p"]=$n
+            fi
         fi
     done < "$STATE"
     # 重新读入数值变量（上面的 export 对已定义变量不生效，这里显式赋值）
-    eval "$(grep -E '^(consec|disabled_at|guard_disabled|announce_ok|empty_streak)=' "$STATE")"
-    eval "$(grep -E '^kind=' "$STATE")"
+    eval "$(grep -E '^(consec|disabled_at|guard_disabled|announce_ok|empty_streak)=' "$STATE" || true)"
+    eval "$(grep -E '^kind=' "$STATE" || true)"
 fi
 [ -n "${empty_streak:-}" ] || empty_streak=0
 
@@ -101,17 +108,27 @@ fi
 [ -z "$task_enabled" ] && { echo "读取任务状态失败,退出"; exit 1; }
 running=$(is_running)
 
-# ---- 统计所有任务日志的运行次数 ----
-logs=$(ls "$LOGDIR"/*_*.log 2>/dev/null | grep -vE "/ai/|task-failure")
+# ---- 统计所有任务日志的运行次数（nullglob + 数组安全处理空格与空目录）----
+shopt -s nullglob
+LOG_FILES=()
+for f in "$LOGDIR"/*_*.log; do
+    [[ "$f" == *"/ai/"* || "$f" == *"task-failure"* ]] && continue
+    LOG_FILES+=("$f")
+done
+shopt -u nullglob
+
 total=0
 declare -A STARTS=()
-while IFS= read -r f; do
-    n=$(grep -c "已加入执行队列" "$f")
-    STARTS["$f"]=$n
-    total=$((total + n))
-done <<< "$logs"
+if [ "${#LOG_FILES[@]}" -gt 0 ]; then
+    for f in "${LOG_FILES[@]}"; do
+        n=$(grep -c "已加入执行队列" "$f" 2>/dev/null || true)
+        n=${n:-0}
+        STARTS["$f"]=$n
+        total=$((total + n))
+    done
+fi
 
-if [ "$total" -gt 0 ] && [ "${#BASELINE[@]}" -eq 0 ]; then
+if [ "$total" -gt 0 ] && [ "${#BASELINE[@]}" -eq 0 ] && [ "${#STARTS[@]}" -gt 0 ]; then
     # 首次运行（或旧版状态文件）：把当前计数当基线，不评估历史
     for f in "${!STARTS[@]}"; do BASELINE["$f"]=${STARTS["$f"]}; done
     echo "初始化基线: $total 次历史运行"
@@ -132,7 +149,9 @@ if [ "$task_enabled" = "0" ] && [ "$guard_disabled" = "1" ]; then
         set_all_tasks 1
         restart_app
         task_enabled=1; guard_disabled=0; consec=0; disabled_at=0; kind=""; announce_ok=1
-        for f in "${!STARTS[@]}"; do BASELINE["$f"]=${STARTS["$f"]}; done
+        if [ "${#STARTS[@]}" -gt 0 ]; then
+            for f in "${!STARTS[@]}"; do BASELINE["$f"]=${STARTS["$f"]}; done
+        fi
         echo "✅ 已恢复任务($why)"
         feishu "✅ 闲鱼监控已恢复($why),将在今天 10:00 到 14:00 之间的随机时刻进行下一轮搜索。"
     fi
@@ -140,46 +159,49 @@ fi
 
 # ---- 2) 评估基线之后的新运行（逐任务日志）----
 new_runs=0; worst=""; worst_detail=""; empty_hits=0; ok_hits=0
-for f in $logs; do
-    cur=${STARTS["$f"]}; base=${BASELINE["$f"]:-0}
-    [ "$cur" -lt "$base" ] && base=$cur     # 日志被轮转/重置
-    if [ "$cur" -le "$base" ]; then BASELINE["$f"]=$cur; continue; fi
-    new_runs=$((new_runs + cur - base))
-    name=$(basename "$f" .log)
-    start_ln=$(grep -n "已加入执行队列" "$f" | tail -1 | cut -d: -f1)
-    block=$(tail -n +"$start_ln" "$f")
-    detail=$(echo "$block" | grep -E "检测到|本次尝试失败|因异常而终止" | tail -1 | cut -c1-110 | tr -d '"\\')
+if [ "${#LOG_FILES[@]}" -gt 0 ]; then
+    for f in "${LOG_FILES[@]}"; do
+        cur=${STARTS["$f"]:-0}; base=${BASELINE["$f"]:-0}
+        [ "$cur" -lt "$base" ] && base=$cur     # 日志被轮转/重置
+        if [ "$cur" -le "$base" ]; then BASELINE["$f"]=$cur; continue; fi
+        new_runs=$((new_runs + cur - base))
+        name=$(basename "$f" .log)
+        start_ln=$(grep -n "已加入执行队列" "$f" | tail -1 | cut -d: -f1)
+        if [ -z "$start_ln" ]; then BASELINE["$f"]=$cur; continue; fi
+        block=$(tail -n +"$start_ln" "$f")
+        detail=$(echo "$block" | grep -E "检测到|本次尝试失败|因异常而终止" | tail -1 | cut -c1-110 | tr -d '"\\')
 
-    if ! echo "$block" | grep -qE "正常结束，本次运行共处理了|因异常而终止"; then
-        if [ "$running" -gt 0 ]; then echo "[$name] 运行进行中,稍后再评估"; new_runs=$((new_runs - 1)); continue; fi
-        v="abnormal"
-    elif echo "$block" | grep -q "已暂停重试"; then
-        v="neutral"
-    elif echo "$block" | grep -qE "检测到登录失效|Login required"; then
-        v="login"
-    elif echo "$block" | grep -qE "检测到风控或验证触发|反爬虫验证|RGV587|FAIL_SYS_USER_VALIDATE|baxia-dialog|被挤爆"; then
-        v="risk"
-    elif echo "$block" | grep -qE "本次尝试失败|因异常而终止"; then
-        v="abnormal"
-    elif echo "$block" | grep -q "未找到商品列表"; then
-        v="empty"
-    else
-        v="ok"
-    fi
-    BASELINE["$f"]=$cur
-    case "$v" in
-        risk|login|abnormal)
-            # 严重程度：risk > login > abnormal，取最严重的一个
-            case "$worst" in
-                "") worst=$v; worst_detail="[$name] ${detail:-无}" ;;
-                risk) ;;
-                login) [ "$v" = "risk" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
-                abnormal) [ "$v" != "abnormal" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
-            esac ;;
-        empty) empty_hits=$((empty_hits + 1)); echo "[$name] 搜索结果为空(不算风控)" ;;
-        ok) ok_hits=$((ok_hits + 1)); echo "[$name] 本轮正常" ;;
-    esac
-done
+        if ! echo "$block" | grep -qE "正常结束，本次运行共处理了|因异常而终止"; then
+            if [ "$running" -gt 0 ]; then echo "[$name] 运行进行中,稍后再评估"; new_runs=$((new_runs - 1)); continue; fi
+            v="abnormal"
+        elif echo "$block" | grep -q "已暂停重试"; then
+            v="neutral"
+        elif echo "$block" | grep -qE "检测到登录失效|Login required"; then
+            v="login"
+        elif echo "$block" | grep -qE "检测到风控或验证触发|反爬虫验证|RGV587|FAIL_SYS_USER_VALIDATE|baxia-dialog|被挤爆"; then
+            v="risk"
+        elif echo "$block" | grep -qE "本次尝试失败|因异常而终止"; then
+            v="abnormal"
+        elif echo "$block" | grep -q "未找到商品列表"; then
+            v="empty"
+        else
+            v="ok"
+        fi
+        BASELINE["$f"]=$cur
+        case "$v" in
+            risk|login|abnormal)
+                # 严重程度：risk > login > abnormal，取最严重的一个
+                case "$worst" in
+                    "") worst=$v; worst_detail="[$name] ${detail:-无}" ;;
+                    risk) ;;
+                    login) [ "$v" = "risk" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
+                    abnormal) [ "$v" != "abnormal" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
+                esac ;;
+            empty) empty_hits=$((empty_hits + 1)); echo "[$name] 搜索结果为空(不算风控)" ;;
+            ok) ok_hits=$((ok_hits + 1)); echo "[$name] 本轮正常" ;;
+        esac
+    done
+fi
 
 if [ "$new_runs" -gt 0 ] && [ -z "$worst" ]; then
     if [ "$empty_hits" -gt 0 ] && [ "$ok_hits" -eq 0 ]; then
