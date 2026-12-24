@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import pytest
 
@@ -157,6 +158,12 @@ def test_clean_market_items_filters_dealers_and_multi_spec_bait(tmp_path: Path):
             "seller": "上山落草",
         },
         {
+            "item_id": "personal_pickup_store",
+            "title": "去年实体店买的 iPhone SE3 128G 外版无锁 个人自用支持同城自提",
+            "price": 830,
+            "seller": "普通个人卖家",
+        },
+        {
             "item_id": "dealer_name_1",
             "title": "出原装的苹果se3 内存128g外版无锁 支持esim",
             "price": 399,
@@ -170,7 +177,7 @@ def test_clean_market_items_filters_dealers_and_multi_spec_bait(tmp_path: Path):
         },
         {
             "item_id": "dealer_title_batch",
-            "title": "批量出苹果 SE3 128G 红色 外版无锁 不需要卡贴 同城可以自提",
+            "title": "批量出苹果 SE3 128G 红色 外版无锁 不需要卡贴",
             "price": 769,
             "seller": "普通昵称A",
         },
@@ -199,7 +206,7 @@ def test_clean_market_items_filters_dealers_and_multi_spec_bait(tmp_path: Path):
         keyword="iphone se3 128g 外版 无锁",
         config=ArbitrageConfig(),
     )
-    assert [i["item_id"] for i in valid] == ["personal_ok"]
+    assert {i["item_id"] for i in valid} == {"personal_ok", "personal_pickup_store"}
     reasons = {r.item_id: r.reason for r in rejected}
     assert reasons["dealer_name_1"].startswith("疑似商家:昵称(")
     assert reasons["dealer_name_2"].startswith("疑似商家:昵称(")
@@ -357,11 +364,13 @@ def test_analyze_keyword_isolates_sampling_snapshots_and_detects_go_and_drops(tm
     assert report.snapshot_source == "sampling"
     assert report.valid_item_count == 16
     assert report.rejected_count == 4
+    assert report.p25 is not None
     assert report.p40 is not None and 1200 <= report.p40 <= 1320
     assert report.retail_seller_ratio == 1.0
     assert report.verdict == "GO"
     assert report.recommended_min_price is not None
     assert report.recommended_max_price is not None
+    assert report.recommended_min_price >= math.floor(report.p25 * 0.65)
     assert report.recommended_min_price < report.recommended_max_price < report.p40
     assert report.estimated_net_profit is not None and report.estimated_net_profit >= 80
     assert len(report.urgent_drops) == 1

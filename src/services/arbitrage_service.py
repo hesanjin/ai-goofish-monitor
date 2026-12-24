@@ -189,22 +189,18 @@ DEALER_SELLER_NAME_KEYWORDS: tuple[str, ...] = (
     "优品",
 )
 
-# 高置信度职业商家/批量出货标题话术特征词
+# 高置信度职业商家/批量出货标题话术特征词（排除“同城自提”“实体店”等个人常用表达）
 DEALER_TITLE_KEYWORDS: tuple[str, ...] = (
     "批量出",
     "批量",
     "大量现货",
     "现货秒发",
-    "同城自提",
-    "同城可以自提",
-    "同城可自提",
     "私聊客服",
     "联系客服",
     "下单送",
     "店铺质保",
     "批发价",
     "支持分期",
-    "实体店",
     "实体门店",
 )
 
@@ -1013,9 +1009,14 @@ def analyze_keyword_arbitrage(
         raw_max = math.floor(p40 * (1.0 - cfg.target_margin) - cfg.friction_fee)
         if raw_max > 0:
             recommended_max_price = int(raw_max)
-            raw_min = max(1, math.floor(p25 * 0.45))
+            # 蹲货下限抬高至 max(P25*0.65, max_price*0.65)，过滤极端低价残次/引流贴以节省 AI 与风控额度
+            raw_min = max(
+                1,
+                math.floor(p25 * 0.65),
+                math.floor(recommended_max_price * 0.65),
+            )
             if raw_min >= recommended_max_price:
-                raw_min = max(1, math.floor(recommended_max_price * 0.5))
+                raw_min = max(1, math.floor(recommended_max_price * 0.65))
             recommended_min_price = int(raw_min)
             estimated_net_profit = int(
                 math.floor(
