@@ -1,10 +1,10 @@
 services:
   app:
     build: .
-    container_name: ai-goofish-monitor-app
+    container_name: ai-goofish-hot-arbitrage-app
     init: true
     ports:
-      - "8000:8000"
+      - "8001:8000"
     env_file:
       - .env
     volumes:

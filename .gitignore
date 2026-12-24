@@ -21,3 +21,5 @@ tools/
 dist-release/
 
 risk-guard.state
+
+.env.bak*
