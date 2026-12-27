@@ -140,8 +140,8 @@ const isSeedDialogOpen = ref(false)
 const seedKeywordsText = ref('')
 const seedMaxPages = ref<number | string>(2)
 const seedAccount = ref<string>(AUTO_ACCOUNT_VALUE)
-const seedUpdateExisting = ref(false)
 const seedDisableCron = ref(true)
+const seedUpdateExisting = ref(false)
 
 // 诊断明细弹窗（双 Tab）
 const isDetailDialogOpen = ref(false)
@@ -319,8 +319,8 @@ async function openSeedDialog() {
   }
   seedKeywordsText.value = ''
   seedMaxPages.value = 2
-  seedUpdateExisting.value = false
   seedDisableCron.value = true
+  seedUpdateExisting.value = false
   seedAccount.value = getDefaultAccountSelection()
   isSeedDialogOpen.value = true
 }
@@ -365,7 +365,7 @@ async function handleSeedSubmit() {
     })
     toast({ title: result.message })
     isSeedDialogOpen.value = false
-    await fetchLeaderboard()
+    await refreshAll()
   } catch (e) {
     toast({
       title: '添加选品词失败',
@@ -414,14 +414,14 @@ async function handleSampleOnce(row: ArbitrageLeaderboardRow) {
       title: '已启动真人节奏行情采样',
       description: res.message,
     })
-    await fetchLeaderboard({ silent: true })
+    await refreshAll({ silent: true })
   } catch (e) {
     toast({
       title: '无法启动采样',
       description: (e as Error).message,
       variant: 'destructive',
     })
-    await fetchLeaderboard({ silent: true })
+    await refreshAll({ silent: true })
   } finally {
     samplingKeyword.value = null
   }
@@ -898,43 +898,44 @@ onUnmounted(() => {
 <template>
   <div class="space-y-6">
     <!-- 顶部标题与主操作 -->
-    <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-      <div>
-        <h1 class="flex items-center gap-2 text-2xl font-bold text-slate-900">
-          <TrendingUp class="h-6 w-6 text-primary" />
+    <div class="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+      <div class="min-w-0">
+        <h1 class="flex items-center gap-2 whitespace-nowrap text-2xl font-bold text-slate-900">
+          <TrendingUp class="h-6 w-6 shrink-0 text-primary" />
           <span>选品比价工作台</span>
         </h1>
         <p class="mt-1 text-sm text-slate-500">
           加选品词 → 真人节奏全市场采样 → 自动去噪算 P40 快出锚点 → 一键转错峰蹲货
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2 xl:flex-nowrap">
         <Button
           variant="outline"
+          class="whitespace-nowrap"
           :disabled="isLoading || isHotLoading"
           @click="refreshAll()"
         >
           <RefreshCw
-            class="mr-2 h-4 w-4"
+            class="mr-1.5 h-4 w-4 shrink-0"
             :class="{ 'animate-spin': isLoading || isHotLoading }"
           />
-          刷新行情
+          <span>刷新行情</span>
         </Button>
-        <Button variant="outline" @click="isExpandDialogOpen = true">
-          <Sparkles class="mr-2 h-4 w-4 text-amber-500" />
-          AI 拓词
+        <Button variant="outline" class="whitespace-nowrap" @click="isExpandDialogOpen = true">
+          <Sparkles class="mr-1.5 h-4 w-4 shrink-0 text-amber-500" />
+          <span>AI 拓词</span>
         </Button>
-        <Button variant="outline" @click="openHotSettingsDialog">
-          <Settings class="mr-2 h-4 w-4" />
-          热销设置
+        <Button variant="outline" class="whitespace-nowrap" @click="openHotSettingsDialog">
+          <Settings class="mr-1.5 h-4 w-4 shrink-0" />
+          <span>热销设置</span>
         </Button>
-        <Button variant="secondary" @click="openHotImportDialog">
-          <Download class="mr-2 h-4 w-4" />
-          导入数码词库
+        <Button variant="secondary" class="whitespace-nowrap" @click="openHotImportDialog">
+          <Download class="mr-1.5 h-4 w-4 shrink-0" />
+          <span>导入数码词库</span>
         </Button>
-        <Button @click="openSeedDialog">
-          <Plus class="mr-2 h-4 w-4" />
-          添加选品词
+        <Button class="whitespace-nowrap" @click="openSeedDialog">
+          <Plus class="mr-1.5 h-4 w-4 shrink-0" />
+          <span>添加选品词</span>
         </Button>
       </div>
     </div>
@@ -972,346 +973,345 @@ onUnmounted(() => {
     </div>
 
     <Tabs v-model="activeTab" class="space-y-6">
-      <TabsList class="grid w-full max-w-[420px] grid-cols-2">
-        <TabsTrigger value="pricing" class="flex items-center gap-1.5">
-          <TrendingUp class="h-4 w-4" />
+      <TabsList class="inline-flex h-auto w-auto flex-nowrap items-center gap-1 p-1">
+        <TabsTrigger value="pricing" class="inline-flex items-center gap-1.5 whitespace-nowrap px-4">
+          <TrendingUp class="h-4 w-4 shrink-0" />
           <span>比价排行榜</span>
         </TabsTrigger>
-        <TabsTrigger value="hot" class="flex items-center gap-1.5">
-          <Flame class="h-4 w-4 text-rose-500" />
+        <TabsTrigger value="hot" class="inline-flex items-center gap-1.5 whitespace-nowrap px-4">
+          <Flame class="h-4 w-4 shrink-0 text-rose-500" />
           <span>数码热销榜</span>
         </TabsTrigger>
       </TabsList>
 
       <TabsContent value="pricing" class="space-y-6">
-
-    <!-- 错误提示 -->
-    <div
-      v-if="error"
-      class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
-      role="alert"
-    >
-      {{ error }}
-    </div>
-
-    <!-- 概览统计卡片 -->
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      <Card>
-        <CardHeader class="pb-2">
-          <CardDescription>监控候选词</CardDescription>
-          <CardTitle class="text-2xl">{{ items.length }}</CardTitle>
-        </CardHeader>
-        <CardContent class="text-xs text-slate-500">
-          含已建采样任务与历史快照词
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader class="pb-2">
-          <CardDescription>🟢 GO 达标可蹲</CardDescription>
-          <CardTitle class="text-2xl text-emerald-600">{{ goCount }}</CardTitle>
-        </CardHeader>
-        <CardContent class="text-xs text-slate-500">
-          满足样本量、离散度、散户比与净利门槛
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader class="pb-2">
-          <CardDescription>已建立蹲货任务</CardDescription>
-          <CardTitle class="text-2xl text-blue-600">{{ snipingCount }}</CardTitle>
-        </CardHeader>
-        <CardContent class="text-xs text-slate-500">
-          可在「任务管理」独立启停与调整
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader class="pb-2">
-          <CardDescription>急出主动降价单</CardDescription>
-          <CardTitle class="text-2xl text-amber-600">{{ urgentDrops.length }}</CardTitle>
-        </CardHeader>
-        <CardContent class="text-xs text-slate-500">
-          跨轮采样识别的个人主动降价标的
-        </CardContent>
-      </Card>
-    </div>
-
-    <!-- 动态核算参数栏 -->
-    <Card>
-      <CardContent class="pt-5">
-        <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div class="space-y-1.5">
-              <Label for="arb-margin">目标毛利率 (%)</Label>
-              <Input
-                id="arb-margin"
-                v-model="marginPercent"
-                type="number"
-                min="0"
-                max="85"
-                step="1"
-                class="w-full sm:w-36"
-                @change="refreshAll()"
-              />
-            </div>
-            <div class="space-y-1.5">
-              <Label for="arb-fee">双向邮费与摩擦 (¥)</Label>
-              <Input
-                id="arb-fee"
-                v-model="frictionFee"
-                type="number"
-                min="0"
-                step="5"
-                class="w-full sm:w-36"
-                @change="refreshAll()"
-              />
-            </div>
-            <div class="space-y-1.5">
-              <Label for="arb-window">行情窗口 (天)</Label>
-              <Input
-                id="arb-window"
-                v-model="windowDays"
-                type="number"
-                min="1"
-                max="90"
-                step="1"
-                class="w-full sm:w-32"
-                @change="refreshAll()"
-              />
-            </div>
-          </div>
-          <div class="flex items-center gap-2 text-xs text-slate-500">
-            <span>纯本地 SQLite 即时重算，0 闲鱼请求</span>
-            <Button variant="secondary" size="sm" :disabled="isLoading || isHotLoading" @click="refreshAll()">
-              应用重算
-            </Button>
-          </div>
+        <!-- 错误提示 -->
+        <div
+          v-if="error"
+          class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+          role="alert"
+        >
+          {{ error }}
         </div>
-      </CardContent>
-    </Card>
 
-    <!-- 选品比价排行榜主表 -->
-    <Card>
-      <CardHeader>
-        <CardTitle class="text-lg">选品比价排行榜</CardTitle>
-        <CardDescription>
-          按 🟢 GO → 🟡 WATCH → ⚠️ MIXED → 🔴 SKIP 及预估单笔净利排序；同词采样后自动进入 30 分钟护号冷却
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="p-0">
-        <div v-if="isLoading && items.length === 0" class="py-12 text-center text-sm text-slate-500">
-          正在核算行情快照...
+        <!-- 概览统计卡片 -->
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>监控候选词</CardDescription>
+              <CardTitle class="text-2xl">{{ items.length }}</CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              含已建采样任务与历史快照词
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>🟢 GO 达标可蹲</CardDescription>
+              <CardTitle class="text-2xl text-emerald-600">{{ goCount }}</CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              满足样本量、离散度、散户比与净利门槛
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>已建立蹲货任务</CardDescription>
+              <CardTitle class="text-2xl text-blue-600">{{ snipingCount }}</CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              可在「任务管理」独立启停与调整
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader class="pb-2">
+              <CardDescription>急出主动降价单</CardDescription>
+              <CardTitle class="text-2xl text-amber-600">{{ urgentDrops.length }}</CardTitle>
+            </CardHeader>
+            <CardContent class="text-xs text-slate-500">
+              跨轮采样识别的个人主动降价标的
+            </CardContent>
+          </Card>
         </div>
-        <div v-else-if="items.length === 0" class="px-6 py-12 text-center">
-          <p class="text-sm font-medium text-slate-700">还没有选品候选词</p>
-          <p class="mt-1 text-xs text-slate-500">
-            点击右上角「添加选品词」建立错峰采样任务（如 iphone se3 128g、switch oled），采样后即可自动算价。
-          </p>
-          <Button class="mt-4" size="sm" @click="openSeedDialog">
-            <Plus class="mr-1.5 h-4 w-4" />
-            立即添加选品词
-          </Button>
-        </div>
-        <div v-else class="overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead class="w-[120px]">评级</TableHead>
-                <TableHead class="min-w-[180px]">选品词 / 采样态</TableHead>
-                <TableHead class="text-right">有效 / 原始</TableHead>
-                <TableHead>P25 / P40锚点 / P50</TableHead>
-                <TableHead class="text-right">离散度</TableHead>
-                <TableHead class="text-right">散户 / 72h</TableHead>
-                <TableHead>建议蹲货区间 / 净利</TableHead>
-                <TableHead class="text-right min-w-[300px]">操作</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              <TableRow v-for="row in items" :key="row.keyword">
-                <TableCell>
-                  <Badge variant="outline" :class="verdictBadgeClass(row.verdict)">
-                    {{ verdictLabel(row.verdict) }}
-                  </Badge>
-                </TableCell>
-                <TableCell>
-                  <div class="font-semibold text-slate-900">{{ row.keyword }}</div>
-                  <div class="mt-0.5 text-xs text-slate-500">
-                    {{ row.run_count }} 轮 · {{ formatSnapshotTime(row.latest_snapshot_at) }}
-                  </div>
-                  <div class="mt-0.5 max-w-[260px] truncate text-[11px] text-slate-400" :title="row.verdict_reason">
-                    {{ row.verdict_reason }}
-                  </div>
-                </TableCell>
-                <TableCell class="text-right font-mono text-sm">
-                  <span class="font-semibold text-slate-900">{{ row.valid_item_count }}</span>
-                  <span class="text-slate-400"> / {{ row.raw_item_count }}</span>
-                </TableCell>
-                <TableCell class="whitespace-nowrap font-mono text-sm">
-                  <span class="text-slate-500">{{ formatPrice(row.p25) }}</span>
-                  <span class="mx-1 text-slate-300">/</span>
-                  <span class="font-bold text-slate-900">{{ formatPrice(row.p40) }}</span>
-                  <span class="mx-1 text-slate-300">/</span>
-                  <span class="text-slate-500">{{ formatPrice(row.p50) }}</span>
-                </TableCell>
-                <TableCell class="text-right font-mono text-sm">
-                  <span
-                    :class="
-                      row.dispersion_ratio !== null && row.dispersion_ratio > 0.45
-                        ? 'font-semibold text-orange-600'
-                        : 'text-slate-700'
-                    "
-                  >
-                    {{ row.dispersion_ratio !== null ? row.dispersion_ratio.toFixed(2) : '—' }}
-                  </span>
-                </TableCell>
-                <TableCell class="text-right font-mono text-xs text-slate-600">
-                  <div>散户 {{ formatPercent(row.retail_seller_ratio) }}</div>
-                  <div class="text-slate-400">72h {{ formatPercent(row.fresh_72h_ratio) }}</div>
-                </TableCell>
-                <TableCell class="whitespace-nowrap">
-                  <div v-if="row.recommended_max_price !== null" class="font-mono text-sm font-semibold text-slate-900">
-                    {{ formatPrice(row.recommended_min_price) }} ~ {{ formatPrice(row.recommended_max_price) }}
-                  </div>
-                  <div v-else class="text-sm text-slate-400">—</div>
-                  <div class="mt-0.5 flex items-center gap-1.5 text-xs">
-                    <span
-                      v-if="row.estimated_net_profit !== null"
-                      :class="row.estimated_net_profit >= 80 ? 'text-emerald-600 font-medium' : 'text-slate-500'"
-                    >
-                      净利约 {{ formatPrice(row.estimated_net_profit) }}
-                    </span>
-                    <Badge
-                      v-if="hasPriceDrift(row)"
-                      variant="outline"
-                      class="border-amber-200 bg-amber-50 px-1.5 py-0 text-[10px] text-amber-700"
-                    >
-                      蹲货基准可更新
-                    </Badge>
-                  </div>
-                </TableCell>
-                <TableCell class="text-right">
-                  <div class="flex flex-wrap items-center justify-end gap-1.5">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      :disabled="!canSampleRow(row)"
-                      :title="
-                        anyTaskRunning
-                          ? '当前有任务运行中，护号锁禁止并发采样'
-                          : row.cooldown_remaining_minutes > 0
-                            ? `冷却中，还需约 ${row.cooldown_remaining_minutes} 分钟`
-                            : '按真人节奏安全采样一次（0 详情页）'
-                      "
-                      @click="handleSampleOnce(row)"
-                    >
-                      <Clock v-if="row.cooldown_remaining_minutes > 0" class="mr-1 h-3.5 w-3.5" />
-                      <Play v-else class="mr-1 h-3.5 w-3.5" />
-                      {{ getSampleButtonLabel(row) }}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      @click="openDetailDialog(row)"
-                    >
-                      <Eye class="mr-1 h-3.5 w-3.5" />
-                      明细
-                    </Button>
-                    <Button
-                      size="sm"
-                      :variant="row.verdict === 'GO' ? 'default' : 'secondary'"
-                      :disabled="!canOpenPromote(row)"
-                      @click="openPromoteDialog(row)"
-                    >
-                      <Target class="mr-1 h-3.5 w-3.5" />
-                      <span v-if="row.snipe_task_id !== null">
-                        更新蹲货{{ row.snipe_max_price ? `(≤¥${row.snipe_max_price})` : '' }}
+
+        <!-- 动态核算参数栏 -->
+        <Card>
+          <CardContent class="pt-5">
+            <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+              <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div class="space-y-1.5">
+                  <Label for="arb-margin">目标毛利率 (%)</Label>
+                  <Input
+                    id="arb-margin"
+                    v-model="marginPercent"
+                    type="number"
+                    min="0"
+                    max="85"
+                    step="1"
+                    class="w-full sm:w-36"
+                    @change="refreshAll()"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <Label for="arb-fee">双向邮费与摩擦 (¥)</Label>
+                  <Input
+                    id="arb-fee"
+                    v-model="frictionFee"
+                    type="number"
+                    min="0"
+                    step="5"
+                    class="w-full sm:w-36"
+                    @change="refreshAll()"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <Label for="arb-window">行情窗口 (天)</Label>
+                  <Input
+                    id="arb-window"
+                    v-model="windowDays"
+                    type="number"
+                    min="1"
+                    max="90"
+                    step="1"
+                    class="w-full sm:w-32"
+                    @change="refreshAll()"
+                  />
+                </div>
+              </div>
+              <div class="flex items-center gap-2 text-xs text-slate-500">
+                <span>纯本地 SQLite 即时重算，0 闲鱼请求</span>
+                <Button variant="secondary" size="sm" :disabled="isLoading || isHotLoading" @click="refreshAll()">
+                  应用重算
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <!-- 选品比价排行榜主表 -->
+        <Card>
+          <CardHeader>
+            <CardTitle class="text-lg">选品比价排行榜</CardTitle>
+            <CardDescription>
+              按 🟢 GO → 🟡 WATCH → ⚠️ MIXED → 🔴 SKIP 及预估单笔净利排序；同词采样后自动进入 30 分钟护号冷却
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="p-0">
+            <div v-if="isLoading && items.length === 0" class="py-12 text-center text-sm text-slate-500">
+              正在核算行情快照...
+            </div>
+            <div v-else-if="items.length === 0" class="px-6 py-12 text-center">
+              <p class="text-sm font-medium text-slate-700">还没有选品候选词</p>
+              <p class="mt-1 text-xs text-slate-500">
+                点击右上角「添加选品词」建立错峰采样任务（如 iphone se3 128g、switch oled），采样后即可自动算价。
+              </p>
+              <Button class="mt-4" size="sm" @click="openSeedDialog">
+                <Plus class="mr-1.5 h-4 w-4" />
+                <span>立即添加选品词</span>
+              </Button>
+            </div>
+            <div v-else class="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead class="w-[120px]">评级</TableHead>
+                    <TableHead class="min-w-[180px]">选品词 / 采样态</TableHead>
+                    <TableHead class="text-right">有效 / 原始</TableHead>
+                    <TableHead>P25 / P40锚点 / P50</TableHead>
+                    <TableHead class="text-right">离散度</TableHead>
+                    <TableHead class="text-right">散户 / 72h</TableHead>
+                    <TableHead>建议蹲货区间 / 净利</TableHead>
+                    <TableHead class="text-right min-w-[300px]">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  <TableRow v-for="row in items" :key="row.keyword">
+                    <TableCell>
+                      <Badge variant="outline" :class="verdictBadgeClass(row.verdict)">
+                        {{ verdictLabel(row.verdict) }}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <div class="font-semibold text-slate-900">{{ row.keyword }}</div>
+                      <div class="mt-0.5 text-xs text-slate-500">
+                        {{ row.run_count }} 轮 · {{ formatSnapshotTime(row.latest_snapshot_at) }}
+                      </div>
+                      <div class="mt-0.5 max-w-[260px] truncate text-[11px] text-slate-400" :title="row.verdict_reason">
+                        {{ row.verdict_reason }}
+                      </div>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-sm">
+                      <span class="font-semibold text-slate-900">{{ row.valid_item_count }}</span>
+                      <span class="text-slate-400"> / {{ row.raw_item_count }}</span>
+                    </TableCell>
+                    <TableCell class="whitespace-nowrap font-mono text-sm">
+                      <span class="text-slate-500">{{ formatPrice(row.p25) }}</span>
+                      <span class="mx-1 text-slate-300">/</span>
+                      <span class="font-bold text-slate-900">{{ formatPrice(row.p40) }}</span>
+                      <span class="mx-1 text-slate-300">/</span>
+                      <span class="text-slate-500">{{ formatPrice(row.p50) }}</span>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-sm">
+                      <span
+                        :class="
+                          row.dispersion_ratio !== null && row.dispersion_ratio > 0.45
+                            ? 'font-semibold text-orange-600'
+                            : 'text-slate-700'
+                        "
+                      >
+                        {{ row.dispersion_ratio !== null ? row.dispersion_ratio.toFixed(2) : '—' }}
                       </span>
-                      <span v-else>转蹲货</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      class="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                      :disabled="!canDeleteRow(row)"
-                      :title="
-                        canDeleteRow(row)
-                          ? '移除候选词及无引用快照'
-                          : '该词仍有 [蹲货狙击] 任务在用，请先在「任务管理」删除蹲货任务后再清理快照'
-                      "
-                      @click="openDeleteDialog(row)"
-                    >
-                      <Trash2 class="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </TableCell>
-              </TableRow>
-            </TableBody>
-          </Table>
-        </div>
-      </CardContent>
-    </Card>
+                    </TableCell>
+                    <TableCell class="text-right font-mono text-xs text-slate-600">
+                      <div>散户 {{ formatPercent(row.retail_seller_ratio) }}</div>
+                      <div class="text-slate-400">72h {{ formatPercent(row.fresh_72h_ratio) }}</div>
+                    </TableCell>
+                    <TableCell class="whitespace-nowrap">
+                      <div v-if="row.recommended_max_price !== null" class="font-mono text-sm font-semibold text-slate-900">
+                        {{ formatPrice(row.recommended_min_price) }} ~ {{ formatPrice(row.recommended_max_price) }}
+                      </div>
+                      <div v-else class="text-sm text-slate-400">—</div>
+                      <div class="mt-0.5 flex items-center gap-1.5 text-xs">
+                        <span
+                          v-if="row.estimated_net_profit !== null"
+                          :class="row.estimated_net_profit >= 80 ? 'text-emerald-600 font-medium' : 'text-slate-500'"
+                        >
+                          净利约 {{ formatPrice(row.estimated_net_profit) }}
+                        </span>
+                        <Badge
+                          v-if="hasPriceDrift(row)"
+                          variant="outline"
+                          class="border-amber-200 bg-amber-50 px-1.5 py-0 text-[10px] text-amber-700"
+                        >
+                          蹲货基准可更新
+                        </Badge>
+                      </div>
+                    </TableCell>
+                    <TableCell class="text-right">
+                      <div class="flex flex-wrap items-center justify-end gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          :disabled="!canSampleRow(row)"
+                          :title="
+                            anyTaskRunning
+                              ? '当前有任务运行中，护号锁禁止并发采样'
+                              : row.cooldown_remaining_minutes > 0
+                                ? `冷却中，还需约 ${row.cooldown_remaining_minutes} 分钟`
+                                : '按真人节奏安全采样一次（0 详情页）'
+                          "
+                          @click="handleSampleOnce(row)"
+                        >
+                          <Clock v-if="row.cooldown_remaining_minutes > 0" class="mr-1 h-3.5 w-3.5" />
+                          <Play v-else class="mr-1 h-3.5 w-3.5" />
+                          <span>{{ getSampleButtonLabel(row) }}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          @click="openDetailDialog(row)"
+                        >
+                          <Eye class="mr-1 h-3.5 w-3.5" />
+                          <span>明细</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          :variant="row.verdict === 'GO' ? 'default' : 'secondary'"
+                          :disabled="!canOpenPromote(row)"
+                          @click="openPromoteDialog(row)"
+                        >
+                          <Target class="mr-1 h-3.5 w-3.5" />
+                          <span v-if="row.snipe_task_id !== null">
+                            更新蹲货{{ row.snipe_max_price ? `(≤¥${row.snipe_max_price})` : '' }}
+                          </span>
+                          <span v-else>转蹲货</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          class="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
+                          :disabled="!canDeleteRow(row)"
+                          :title="
+                            canDeleteRow(row)
+                              ? '移除候选词及无引用快照'
+                              : '该词仍有 [蹲货狙击] 任务在用，请先在「任务管理」删除蹲货任务后再清理快照'
+                          "
+                          @click="openDeleteDialog(row)"
+                        >
+                          <Trash2 class="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
 
-    <!-- 个人急出主动降价抄底区 -->
-    <Card>
-      <CardHeader>
-        <CardTitle class="flex items-center gap-2 text-lg">
-          <TrendingDown class="h-5 w-5 text-amber-600" />
-          <span>个人急出主动降价抄底清单</span>
-        </CardTitle>
-        <CardDescription>
-          同一关键词累计 ≥2 轮跨时段采样后，自动识别个人卖家主动降价 ≥8% 且现价低于 P40 锚点的捡漏标的
-        </CardDescription>
-      </CardHeader>
-      <CardContent class="p-0">
-        <div v-if="urgentDrops.length === 0" class="px-6 py-8 text-center text-sm text-slate-500">
-          暂无满足条件的个人主动降价标的（需同一词积累至少 2 轮跨时段采样快照）。
-        </div>
-        <div v-else class="overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>关键词</TableHead>
-                <TableHead class="text-right">现价</TableHead>
-                <TableHead>最高价 → 现价 (跌幅)</TableHead>
-                <TableHead>卖家</TableHead>
-                <TableHead>标题</TableHead>
-                <TableHead class="text-right">直达</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              <TableRow v-for="drop in urgentDrops" :key="`${drop.keyword}-${drop.item_id}`">
-                <TableCell class="font-medium">{{ drop.keyword }}</TableCell>
-                <TableCell class="text-right font-mono font-bold text-emerald-700">
-                  {{ formatPrice(drop.current_price) }}
-                </TableCell>
-                <TableCell class="whitespace-nowrap font-mono text-xs">
-                  <span class="text-slate-400 line-through">{{ formatPrice(drop.peak_price) }}</span>
-                  <span class="mx-1">→</span>
-                  <span class="font-semibold text-rose-600">
-                    -{{ (drop.drop_pct * 100).toFixed(1) }}%
-                  </span>
-                </TableCell>
-                <TableCell class="text-sm text-slate-600">{{ drop.seller }}</TableCell>
-                <TableCell class="max-w-[320px] truncate text-sm text-slate-800" :title="drop.title">
-                  {{ drop.title }}
-                </TableCell>
-                <TableCell class="text-right">
-                  <a
-                    v-if="isSafeExternalLink(drop.link)"
-                    :href="drop.link"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                  >
-                    打开
-                    <ExternalLink class="h-3.5 w-3.5" />
-                  </a>
-                  <span v-else class="text-xs text-slate-400">—</span>
-                </TableCell>
-              </TableRow>
-            </TableBody>
-          </Table>
-        </div>
-      </CardContent>
-    </Card>
+        <!-- 个人急出主动降价抄底区 -->
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-lg">
+              <TrendingDown class="h-5 w-5 text-amber-600" />
+              <span>个人急出主动降价抄底清单</span>
+            </CardTitle>
+            <CardDescription>
+              同一关键词累计 ≥2 轮跨时段采样后，自动识别个人卖家主动降价 ≥8% 且现价低于 P40 锚点的捡漏标的
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="p-0">
+            <div v-if="urgentDrops.length === 0" class="px-6 py-8 text-center text-sm text-slate-500">
+              暂无满足条件的个人主动降价标的（需同一词积累至少 2 轮跨时段采样快照）。
+            </div>
+            <div v-else class="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>关键词</TableHead>
+                    <TableHead class="text-right">现价</TableHead>
+                    <TableHead>最高价 → 现价 (跌幅)</TableHead>
+                    <TableHead>卖家</TableHead>
+                    <TableHead>标题</TableHead>
+                    <TableHead class="text-right">直达</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  <TableRow v-for="drop in urgentDrops" :key="`${drop.keyword}-${drop.item_id}`">
+                    <TableCell class="font-medium">{{ drop.keyword }}</TableCell>
+                    <TableCell class="text-right font-mono font-bold text-emerald-700">
+                      {{ formatPrice(drop.current_price) }}
+                    </TableCell>
+                    <TableCell class="whitespace-nowrap font-mono text-xs">
+                      <span class="text-slate-400 line-through">{{ formatPrice(drop.peak_price) }}</span>
+                      <span class="mx-1">→</span>
+                      <span class="font-semibold text-rose-600">
+                        -{{ (drop.drop_pct * 100).toFixed(1) }}%
+                      </span>
+                    </TableCell>
+                    <TableCell class="text-sm text-slate-600">{{ drop.seller }}</TableCell>
+                    <TableCell class="max-w-[320px] truncate text-sm text-slate-800" :title="drop.title">
+                      {{ drop.title }}
+                    </TableCell>
+                    <TableCell class="text-right">
+                      <a
+                        v-if="isSafeExternalLink(drop.link)"
+                        :href="drop.link"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                      >
+                        <span>打开</span>
+                        <ExternalLink class="h-3.5 w-3.5" />
+                      </a>
+                      <span v-else class="text-xs text-slate-400">—</span>
+                    </TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
       </TabsContent>
 
       <!-- Tab 2：电子数码热销 / 增长榜 + 今日随机采样计划 -->
@@ -1428,9 +1428,9 @@ onUnmounted(() => {
                 <span>
                   窗口 {{ hotLeaderboard?.config.window_days ?? normalizedWindowDays }} 天 · 高热度：想要 ≥ {{ hotLeaderboard?.config.hot_want_threshold ?? 10 }}
                 </span>
-                <Button size="sm" variant="outline" @click="openHotSettingsDialog">
-                  <Settings class="mr-1.5 h-3.5 w-3.5" />
-                  调整设置
+                <Button size="sm" variant="outline" class="whitespace-nowrap" @click="openHotSettingsDialog">
+                  <Settings class="mr-1.5 h-3.5 w-3.5 shrink-0" />
+                  <span>调整设置</span>
                 </Button>
               </div>
             </div>
@@ -1455,11 +1455,11 @@ onUnmounted(() => {
             <div v-else-if="hotItems.length === 0" class="px-6 py-12 text-center">
               <p class="text-sm font-medium text-slate-700">当前尚无数码候选词</p>
               <p class="mt-1 text-xs text-slate-500">
-                点击「导入数码词库」一键导入 4 大数码子品类共 20 个高周转型号词（固定绑定 account_1，由每日随机计划器错峰采样）。
+                点击「导入数码词库」一键导入数码子品类型号词（固定绑定 account_1，由每日随机计划器错峰采样）。
               </p>
               <Button class="mt-4" size="sm" @click="openHotImportDialog">
                 <Download class="mr-1.5 h-4 w-4" />
-                一键导入数码词库
+                <span>一键导入数码词库</span>
               </Button>
             </div>
             <div v-else class="overflow-x-auto">
@@ -1568,7 +1568,7 @@ onUnmounted(() => {
                       <div class="flex items-center justify-end gap-1.5">
                         <Button size="sm" variant="ghost" @click="openDetailDialog(row)">
                           <Eye class="mr-1 h-3.5 w-3.5" />
-                          明细
+                          <span>明细</span>
                         </Button>
                         <Button
                           size="sm"
@@ -1670,7 +1670,7 @@ onUnmounted(() => {
         <DialogHeader>
           <DialogTitle>添加选品候选词</DialogTitle>
           <DialogDescription>
-            系统将按 12 分钟步长自动错峰创建 [行情采样] 任务（无价格截断、0 详情页、0 AI 消耗）。
+            系统将创建 [行情采样] 任务（无价格截断、0 详情页、0 AI 消耗）；默认加入每日随机计划器防风控。
           </DialogDescription>
         </DialogHeader>
         <div class="space-y-4 py-2">
@@ -1714,22 +1714,22 @@ onUnmounted(() => {
           </div>
           <div class="flex items-center space-x-2">
             <Checkbox
-              id="seed-update"
-              :model-value="seedUpdateExisting"
-              @update:model-value="(val) => (seedUpdateExisting = val === true)"
-            />
-            <Label for="seed-update" class="cursor-pointer text-xs text-slate-600">
-              若同名采样任务已存在，则覆盖更新页数与账号绑定
-            </Label>
-          </div>
-          <div class="flex items-center space-x-2">
-            <Checkbox
               id="seed-disable-cron"
               :model-value="seedDisableCron"
               @update:model-value="(val) => (seedDisableCron = val === true)"
             />
             <Label for="seed-disable-cron" class="cursor-pointer text-xs text-slate-600">
               加入每日随机计划器（推荐，无固定 Cron，统一错峰调度防风控）
+            </Label>
+          </div>
+          <div class="flex items-center space-x-2">
+            <Checkbox
+              id="seed-update"
+              :model-value="seedUpdateExisting"
+              @update:model-value="(val) => (seedUpdateExisting = val === true)"
+            />
+            <Label for="seed-update" class="cursor-pointer text-xs text-slate-600">
+              若同名采样任务已存在，则覆盖更新页数与账号绑定
             </Label>
           </div>
         </div>
@@ -1845,7 +1845,7 @@ onUnmounted(() => {
                           rel="noopener noreferrer"
                           class="inline-flex items-center text-xs font-medium text-primary hover:underline"
                         >
-                          查看
+                          <span>查看</span>
                           <ExternalLink class="ml-0.5 h-3 w-3" />
                         </a>
                         <span v-else class="text-xs text-slate-400">—</span>
@@ -1857,42 +1857,44 @@ onUnmounted(() => {
             </TabsContent>
 
             <TabsContent value="rejected" class="mt-3">
-              <RejectedReasonSummary :items="detailData.rejected_items" />
               <div
                 v-if="detailData.rejected_items.length === 0"
                 class="rounded-lg border py-8 text-center text-sm text-slate-500"
               >
                 本次快照没有被剔除的噪音样本。
               </div>
-              <div v-else class="max-h-[420px] overflow-auto rounded-lg border">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead class="w-[170px]">剔除原因</TableHead>
-                      <TableHead class="text-right w-[90px]">标价</TableHead>
-                      <TableHead>商品标题</TableHead>
-                      <TableHead class="w-[110px]">卖家</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    <TableRow v-for="item in detailData.rejected_items" :key="`${item.item_id}-${item.reason}`">
-                      <TableCell>
-                        <Badge variant="outline" class="border-rose-200 bg-rose-50 text-[11px] text-rose-700">
-                          {{ item.reason }}
-                        </Badge>
-                      </TableCell>
-                      <TableCell class="text-right font-mono text-sm text-slate-600">
-                        {{ formatPrice(item.price) }}
-                      </TableCell>
-                      <TableCell class="max-w-[320px] truncate text-sm text-slate-700" :title="item.title">
-                        {{ item.title }}
-                      </TableCell>
-                      <TableCell class="max-w-[110px] truncate text-xs text-slate-500">
-                        {{ item.seller || '—' }}
-                      </TableCell>
-                    </TableRow>
-                  </TableBody>
-                </Table>
+              <div v-else>
+                <RejectedReasonSummary :items="detailData.rejected_items" />
+                <div class="max-h-[420px] overflow-auto rounded-lg border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead class="w-[170px]">剔除原因</TableHead>
+                        <TableHead class="text-right w-[90px]">标价</TableHead>
+                        <TableHead>商品标题</TableHead>
+                        <TableHead class="w-[110px]">卖家</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      <TableRow v-for="item in detailData.rejected_items" :key="`${item.item_id}-${item.reason}`">
+                        <TableCell>
+                          <Badge variant="outline" class="border-rose-200 bg-rose-50 text-[11px] text-rose-700">
+                            {{ item.reason }}
+                          </Badge>
+                        </TableCell>
+                        <TableCell class="text-right font-mono text-sm text-slate-600">
+                          {{ formatPrice(item.price) }}
+                        </TableCell>
+                        <TableCell class="max-w-[320px] truncate text-sm text-slate-700" :title="item.title">
+                          {{ item.title }}
+                        </TableCell>
+                        <TableCell class="max-w-[110px] truncate text-xs text-slate-500" :title="item.seller">
+                          {{ item.seller || '—' }}
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </div>
               </div>
             </TabsContent>
           </Tabs>
