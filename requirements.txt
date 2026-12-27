@@ -2,6 +2,7 @@ python-dotenv
 playwright
 requests
 openai
+aiohttp>=3.14.3
 fastapi
 uvicorn[standard]
 pydantic-settings
