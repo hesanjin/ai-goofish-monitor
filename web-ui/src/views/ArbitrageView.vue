@@ -974,13 +974,17 @@ onUnmounted(() => {
 
     <Tabs v-model="activeTab" class="space-y-6">
       <TabsList class="inline-flex h-auto w-auto flex-nowrap items-center gap-1 p-1">
-        <TabsTrigger value="pricing" class="inline-flex items-center gap-1.5 whitespace-nowrap px-4">
-          <TrendingUp class="h-4 w-4 shrink-0" />
-          <span>比价排行榜</span>
+        <TabsTrigger value="pricing" class="whitespace-nowrap px-4">
+          <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <TrendingUp class="h-4 w-4 shrink-0" />
+            <span>比价排行榜</span>
+          </span>
         </TabsTrigger>
-        <TabsTrigger value="hot" class="inline-flex items-center gap-1.5 whitespace-nowrap px-4">
-          <Flame class="h-4 w-4 shrink-0 text-rose-500" />
-          <span>数码热销榜</span>
+        <TabsTrigger value="hot" class="whitespace-nowrap px-4">
+          <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <Flame class="h-4 w-4 shrink-0 text-rose-500" />
+            <span>数码热销榜</span>
+          </span>
         </TabsTrigger>
       </TabsList>
 
