@@ -32,6 +32,7 @@ class ProcessService:
         self.task_names: Dict[int, str] = {}
         self.exit_watchers: Dict[int, asyncio.Task] = {}
         self.failure_guard = FailureGuard()
+        self._start_lock = asyncio.Lock()
         self._on_started: LifecycleHook | None = None
         self._on_stopped: LifecycleHook | None = None
 
@@ -67,6 +68,20 @@ class ProcessService:
         process = self.processes.get(task_id)
         return process is not None and process.returncode is None
 
+    def get_running_task_names(self, *, exclude_task_id: int | None = None) -> list[str]:
+        """返回当前仍在运行的任务名称列表。"""
+        names: list[str] = []
+        for current_id, process in list(self.processes.items()):
+            if exclude_task_id is not None and current_id == exclude_task_id:
+                continue
+            if process is not None and process.returncode is None:
+                names.append(self.task_names.get(current_id) or f"ID:{current_id}")
+        return names
+
+    def has_any_running(self, *, exclude_task_id: int | None = None) -> bool:
+        """检查是否存在正在运行的爬虫任务。"""
+        return bool(self.get_running_task_names(exclude_task_id=exclude_task_id))
+
     async def _drain_finished_process(self, task_id: int) -> None:
         process = self.processes.get(task_id)
         if process is None or process.returncode is None:
@@ -79,6 +94,10 @@ class ProcessService:
 
         self._cleanup_runtime(task_id, process)
         await self._invoke_hook(self._on_stopped, task_id)
+
+    async def _drain_all_finished_processes(self) -> None:
+        for current_id in list(self.processes.keys()):
+            await self._drain_finished_process(current_id)
 
     def _open_log_file(self, task_id: int, task_name: str) -> tuple[str, TextIO]:
         os.makedirs("logs", exist_ok=True)
@@ -132,31 +151,45 @@ class ProcessService:
 
     async def start_task(self, task_id: int, task_name: str) -> bool:
         """启动任务进程"""
-        await self._drain_finished_process(task_id)
-        if self.is_running(task_id):
-            print(f"任务 '{task_name}' (ID: {task_id}) 已在运行中")
+        skip_decision = None
+        async with self._start_lock:
+            await self._drain_all_finished_processes()
+            if self.is_running(task_id):
+                print(f"任务 '{task_name}' (ID: {task_id}) 已在运行中")
+                return False
+
+            other_running = self.get_running_task_names(exclude_task_id=task_id)
+            if other_running:
+                print(
+                    f"跳过启动任务 '{task_name}' (ID: {task_id})："
+                    f"已有其他任务正在运行 ({', '.join(other_running)})"
+                )
+                return False
+
+            decision = self.failure_guard.should_skip_start(
+                task_name,
+                cookie_path=self._resolve_cookie_path(task_name),
+            )
+            if decision.skip:
+                skip_decision = decision
+            else:
+                log_file_path = ""
+                log_file_handle = None
+                try:
+                    log_file_path, log_file_handle = self._open_log_file(task_id, task_name)
+                    process = await self._spawn_process(task_name, log_file_handle)
+                except Exception as exc:
+                    self._close_log_handle(log_file_handle)
+                    print(f"启动任务 '{task_name}' 失败: {exc}")
+                    return False
+
+                self._register_runtime(task_id, task_name, process, log_file_path, log_file_handle)
+                print(f"启动任务 '{task_name}' (PID: {process.pid})")
+
+        if skip_decision is not None:
+            await self._notify_skip(task_name, skip_decision)
             return False
 
-        decision = self.failure_guard.should_skip_start(
-            task_name,
-            cookie_path=self._resolve_cookie_path(task_name),
-        )
-        if decision.skip:
-            await self._notify_skip(task_name, decision)
-            return False
-
-        log_file_path = ""
-        log_file_handle = None
-        try:
-            log_file_path, log_file_handle = self._open_log_file(task_id, task_name)
-            process = await self._spawn_process(task_name, log_file_handle)
-        except Exception as exc:
-            self._close_log_handle(log_file_handle)
-            print(f"启动任务 '{task_name}' 失败: {exc}")
-            return False
-
-        self._register_runtime(task_id, task_name, process, log_file_path, log_file_handle)
-        print(f"启动任务 '{task_name}' (PID: {process.pid})")
         await self._invoke_hook(self._on_started, task_id)
         return True
 

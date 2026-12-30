@@ -109,3 +109,52 @@ def test_process_service_adds_debug_limit_arg_when_env_enabled(monkeypatch):
         "--debug-limit",
         "1",
     ]
+
+
+def test_process_service_rejects_cross_task_concurrent_start(monkeypatch, tmp_path):
+    spawned: list[tuple[tuple, FakeProcess]] = []
+
+    async def run_scenario():
+        service = ProcessService()
+        service.failure_guard.should_skip_start = lambda *args, **kwargs: SimpleNamespace(
+            skip=False,
+            should_notify=False,
+            reason="",
+            consecutive_failures=0,
+            paused_until=None,
+        )
+
+        async def fake_create_subprocess_exec(*args, **_kwargs):
+            await asyncio.sleep(0.01)
+            proc = FakeProcess(pid=5000 + len(spawned))
+            spawned.append((args, proc))
+            return proc
+
+        monkeypatch.setattr(
+            "src.services.process_service.build_task_log_path",
+            lambda task_id, _task_name: str(tmp_path / f"task-{task_id}.log"),
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+        # 并发同时触发两个不同任务，_start_lock 应保证只拉起 1 个进程
+        results = await asyncio.gather(
+            service.start_task(0, "iphone se3 64g"),
+            service.start_task(3, "索尼 zv-e10"),
+        )
+        assert sorted(results) == [False, True]
+        assert len(spawned) == 1
+        assert service.has_any_running() is True
+
+        # 第一个进程运行期间再次启动另一任务仍被拒绝，且不会创建新进程
+        running_id = 0 if service.is_running(0) else 3
+        other_id = 3 if running_id == 0 else 0
+        assert await service.start_task(other_id, "switch oled") is False
+        assert len(spawned) == 1
+
+        # 第一个进程退出后，允许启动下一个任务
+        spawned[0][1].finish(0)
+        assert await service.start_task(other_id, "switch oled") is True
+        assert len(spawned) == 2
+        spawned[1][1].finish(0)
+
+    asyncio.run(run_scenario())

@@ -180,6 +180,8 @@ if [ "${#LOG_FILES[@]}" -gt 0 ]; then
             v="login"
         elif echo "$block" | grep -qE "检测到风控或验证触发|反爬虫验证|RGV587|FAIL_SYS_USER_VALIDATE|baxia-dialog|被挤爆"; then
             v="risk"
+        elif echo "$block" | grep -qE "ProcessSingleton|SingletonLock"; then
+            v="local_lock"
         elif echo "$block" | grep -qE "本次尝试失败|因异常而终止"; then
             v="abnormal"
         elif echo "$block" | grep -q "未找到商品列表"; then
@@ -197,6 +199,7 @@ if [ "${#LOG_FILES[@]}" -gt 0 ]; then
                     login) [ "$v" = "risk" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
                     abnormal) [ "$v" != "abnormal" ] && { worst=$v; worst_detail="[$name] ${detail:-无}"; } ;;
                 esac ;;
+            local_lock) echo "[$name] 本地浏览器Profile锁冲突(不算风控)" ;;
             empty) empty_hits=$((empty_hits + 1)); echo "[$name] 搜索结果为空(不算风控)" ;;
             ok) ok_hits=$((ok_hits + 1)); echo "[$name] 本轮正常" ;;
         esac

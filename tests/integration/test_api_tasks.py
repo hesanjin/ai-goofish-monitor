@@ -193,3 +193,24 @@ def test_delete_task_stops_runtime_and_reindexes_process_state(
     process_service = api_context["process_service"]
     assert process_service.stopped == [0]
     assert process_service.reindexed == []
+
+
+def test_start_task_returns_409_when_another_task_is_running(
+    api_client,
+    sample_task_payload,
+):
+    second_payload = dict(sample_task_payload)
+    second_payload["task_name"] = "Sony ZV-E10"
+    second_payload["keyword"] = "索尼 zv-e10"
+
+    assert api_client.post("/api/tasks/", json=sample_task_payload).status_code == 200
+    assert api_client.post("/api/tasks/", json=second_payload).status_code == 200
+
+    assert api_client.post("/api/tasks/start/0").status_code == 200
+
+    conflict_resp = api_client.post("/api/tasks/start/1")
+    assert conflict_resp.status_code == 409
+    assert sample_task_payload["task_name"] in conflict_resp.json()["detail"]
+
+    assert api_client.post("/api/tasks/stop/0").status_code == 200
+    assert api_client.post("/api/tasks/start/1").status_code == 200

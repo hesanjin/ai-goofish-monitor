@@ -263,6 +263,20 @@ async def start_task(
         raise HTTPException(status_code=400, detail="任务已被禁用，无法启动")
     if task.is_running:
         raise HTTPException(status_code=400, detail="任务已在运行中")
+
+    running_names: list[str] = []
+    get_running_fn = getattr(process_service, "get_running_task_names", None)
+    if callable(get_running_fn):
+        running_names.extend(get_running_fn(exclude_task_id=task_id))
+    for item in await task_service.get_all_tasks():
+        if item.id != task_id and item.is_running and item.task_name not in running_names:
+            running_names.append(item.task_name)
+    if running_names:
+        raise HTTPException(
+            status_code=409,
+            detail=f"已有其他任务正在运行（{'、'.join(running_names)}），请等待完成后再启动",
+        )
+
     success = await process_service.start_task(task_id, task.task_name)
     if not success:
         raise HTTPException(status_code=500, detail="启动任务失败")
